@@ -1,0 +1,27 @@
+[workspace]
+members = []
+resolver = "3"
+
+[workspace.dependencies]
+gix = { version = "0.91", default-features = false, features = ["sha1", "sha256", "status"] }
+
+[package]
+name = "bd-git"
+version = "0.5.0-dev"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Local Git inspection for Baby Dragon applications"
+
+[dependencies]
+gix.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.dev]
+debug = 0
