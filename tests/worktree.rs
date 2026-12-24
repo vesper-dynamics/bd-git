@@ -50,3 +50,51 @@ fn follows_external_git_without_staging() {
     assert!(status.branch.is_none() && status.head.is_some());
     assert_eq!((status.staged, status.worktree), (0, 1));
 }
+
+#[test]
+fn inspect_full_diffs_in_place_and_stages_files() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    git(root, &["init", "-q", "-b", "main"]);
+    fs::write(root.join("note.md"), "# Title\nHello world\n").unwrap();
+    bd_git::stage(root, "note.md").unwrap();
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Example",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "Initial commit",
+        ],
+    );
+
+    fs::write(root.join("note.md"), "# Title\nHello spool\n").unwrap();
+    let snap = bd_git::inspect_full(root, 10).unwrap();
+    assert_eq!(snap.status.branch.as_deref(), Some("main"));
+    assert_eq!(snap.files.len(), 1);
+    assert_eq!(snap.files[0].path, "note.md");
+    assert_eq!(snap.files[0].worktree, Some(bd_git::ChangeKind::Modified));
+    assert_eq!(snap.branches.len(), 1);
+    assert!(snap.branches[0].current);
+    assert_eq!(snap.commits.len(), 1);
+    assert_eq!(snap.commits[0].summary, "Initial commit");
+
+    let diff = bd_git::diff_file(root, "note.md", false, 2).unwrap();
+    assert_eq!(diff.additions, 1);
+    assert_eq!(diff.deletions, 1);
+    assert!(
+        diff.hunks[0]
+            .lines
+            .iter()
+            .any(|l| l.kind == bd_git::LineKind::Modified)
+    );
+
+    bd_git::stage(root, "note.md").unwrap();
+    let staged_diff = bd_git::diff_file(root, "note.md", true, 2).unwrap();
+    assert_eq!(staged_diff.additions, 1);
+    bd_git::unstage(root, "note.md").unwrap();
+    assert_eq!(bd_git::inspect(root).unwrap().staged, 0);
+}
