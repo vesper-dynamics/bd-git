@@ -98,3 +98,103 @@ fn inspect_full_diffs_in_place_and_stages_files() {
     bd_git::unstage(root, "note.md").unwrap();
     assert_eq!(bd_git::inspect(root).unwrap().staged, 0);
 }
+
+#[test]
+fn stages_single_hunk_and_rejects_stale_disk_edits() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    git(root, &["init", "-q", "-b", "main"]);
+    let base = (1..=20)
+        .map(|i| format!("line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    fs::write(root.join("multi.txt"), &base).unwrap();
+    bd_git::stage(root, "multi.txt").unwrap();
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Example",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "Base",
+        ],
+    );
+
+    // Edit line 2 and line 19 to produce two separate hunks.
+    let edited = base
+        .replace("line 2\n", "line TWO\n")
+        .replace("line 19\n", "line NINETEEN\n");
+    fs::write(root.join("multi.txt"), &edited).unwrap();
+    let diff = bd_git::diff_file(root, "multi.txt", false, 1).unwrap();
+    assert_eq!(diff.hunks.len(), 2);
+
+    // Stage only hunk 0: hunk 0 becomes staged, hunk 1 remains unstaged.
+    bd_git::stage_hunk(root, &diff, 0).unwrap();
+    let staged = bd_git::diff_file(root, "multi.txt", true, 1).unwrap();
+    let remaining = bd_git::diff_file(root, "multi.txt", false, 1).unwrap();
+    assert_eq!(staged.hunks.len(), 1);
+    assert_eq!(remaining.hunks.len(), 1);
+
+    // Modify the file on disk while holding the now-stale `remaining` diff.
+    let index_before = fs::read(root.join(".git/index")).unwrap();
+    fs::write(
+        root.join("multi.txt"),
+        edited.replace("line 10\n", "line TEN\n"),
+    )
+    .unwrap();
+    assert_eq!(
+        bd_git::stage_hunk(root, &remaining, 0),
+        Err(bd_git::Error::Stale)
+    );
+    assert_eq!(fs::read(root.join(".git/index")).unwrap(), index_before);
+}
+
+#[test]
+fn diffs_commits_in_place() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    git(root, &["init", "-q", "-b", "main"]);
+    fs::write(root.join("a.txt"), "hello world\n").unwrap();
+    bd_git::stage(root, "a.txt").unwrap();
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Example",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "First",
+        ],
+    );
+    fs::write(root.join("a.txt"), "hello spool\n").unwrap();
+    bd_git::stage(root, "a.txt").unwrap();
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Example",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "Second",
+        ],
+    );
+    let snap = bd_git::inspect_full(root, 10).unwrap();
+    assert_eq!(snap.commits.len(), 2);
+    let diffs = bd_git::diff_commit(root, &snap.commits[0].id, 2).unwrap();
+    assert_eq!(diffs.len(), 1);
+    assert_eq!(diffs[0].path, "a.txt");
+    assert!(
+        diffs[0].hunks[0]
+            .lines
+            .iter()
+            .any(|l| l.kind == bd_git::LineKind::Modified)
+    );
+}

@@ -104,6 +104,31 @@ impl DiffHunk {
         }
         out
     }
+
+    /// Format this single hunk as a unified patch suitable for `git apply --cached`.
+    pub fn to_patch(&self, path: &str) -> String {
+        let unified = self.to_unified_lines();
+        let old_count = unified.iter().filter(|l| l.old_line.is_some()).count();
+        let new_count = unified.iter().filter(|l| l.new_line.is_some()).count();
+        let old_start = if old_count == 0 { 0 } else { self.old_start };
+        let new_start = if new_count == 0 { 0 } else { self.new_start };
+        let mut patch = format!(
+            "--- a/{path}\n+++ b/{path}\n@@ -{old_start},{old_count} +{new_start},{new_count} @@\n"
+        );
+        for line in unified {
+            let prefix = match line.kind {
+                LineKind::Context | LineKind::Modified => ' ',
+                LineKind::Added => '+',
+                LineKind::Removed => '-',
+            };
+            patch.push(prefix);
+            for span in &line.spans {
+                patch.push_str(&span.text);
+            }
+            patch.push('\n');
+        }
+        patch
+    }
 }
 
 /// Complete structured diff for one file.
@@ -119,6 +144,19 @@ pub struct FileDiff {
     pub deletions: usize,
     /// True when either side contained NUL bytes or non-UTF-8 binary data.
     pub binary: bool,
+    /// FNV-1a 64-bit fingerprint of working-tree bytes when this unstaged diff
+    /// was computed, used by `stage_hunk` to reject stale disk edits.
+    pub worktree_fingerprint: Option<u64>,
+}
+
+/// Deterministic 64-bit FNV-1a fingerprint used to detect on-disk file changes.
+pub fn fingerprint(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -411,6 +449,7 @@ pub fn diff_text(path: impl Into<String>, old: &str, new: &str, context: usize) 
             additions: 0,
             deletions: 0,
             binary: false,
+            worktree_fingerprint: None,
         };
     }
 
@@ -449,6 +488,7 @@ pub fn diff_text(path: impl Into<String>, old: &str, new: &str, context: usize) 
         additions,
         deletions,
         binary: false,
+        worktree_fingerprint: None,
     }
 }
 

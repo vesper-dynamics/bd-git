@@ -8,8 +8,9 @@ pub use diff::{DiffHunk, DiffLine, DiffSpan, FileDiff, LineKind, SpanKind, diff_
 use std::{
     collections::BTreeMap,
     fs,
+    io::Write,
     path::{Component, Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 const MAX_DIFF_BYTES: usize = 512 * 1024;
@@ -118,6 +119,8 @@ pub enum Error {
     Status,
     /// Supplied path, branch name, or commit message was invalid.
     Invalid,
+    /// Working-tree file changed on disk since the diff being staged was computed.
+    Stale,
     /// Explicit Git mutation command failed.
     Command,
 }
@@ -363,17 +366,19 @@ pub fn diff_file(
 ) -> Result<FileDiff, Error> {
     let (canonical, repo) = open_trusted(root)?;
     let rel = validate_rel_path(rel_path)?;
-    let (old_bytes, new_bytes) = if staged {
+    let (old_bytes, new_bytes, fp) = if staged {
         (
             read_head_blob(&repo, rel_path).unwrap_or_default(),
             read_index_blob(&repo, rel_path).unwrap_or_default(),
+            None,
         )
     } else {
         let base = read_index_blob(&repo, rel_path)
             .or_else(|| read_head_blob(&repo, rel_path))
             .unwrap_or_default();
         let disk = read_disk_file(&canonical, rel).unwrap_or_default();
-        (base, disk)
+        let fp = Some(diff::fingerprint(&disk));
+        (base, disk, fp)
     };
 
     if old_bytes.len() > MAX_DIFF_BYTES || new_bytes.len() > MAX_DIFF_BYTES {
@@ -383,6 +388,7 @@ pub fn diff_file(
             additions: 0,
             deletions: 0,
             binary: true,
+            worktree_fingerprint: fp,
         });
     }
     if is_binary(&old_bytes) || is_binary(&new_bytes) {
@@ -392,11 +398,151 @@ pub fn diff_file(
             additions: 0,
             deletions: 0,
             binary: true,
+            worktree_fingerprint: fp,
         });
     }
     let old_str = String::from_utf8(old_bytes).unwrap_or_default();
     let new_str = String::from_utf8(new_bytes).unwrap_or_default();
-    Ok(diff_text(rel_path, &old_str, &new_str, context))
+    let mut out = diff_text(rel_path, &old_str, &new_str, context);
+    out.worktree_fingerprint = fp;
+    Ok(out)
+}
+
+fn collect_tree_blobs(
+    repo: &gix::Repository,
+    tree_id: gix::ObjectId,
+    prefix: &str,
+    out: &mut BTreeMap<String, gix::ObjectId>,
+) {
+    if out.len() >= 2000 {
+        return;
+    }
+    let Ok(obj) = repo.find_object(tree_id) else {
+        return;
+    };
+    let Ok(tree) = obj.try_into_tree() else {
+        return;
+    };
+    for entry in tree.iter().flatten() {
+        if out.len() >= 2000 {
+            break;
+        }
+        let name = entry.filename().to_string();
+        let path = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if entry.mode().is_tree() {
+            collect_tree_blobs(repo, entry.object_id(), &path, out);
+        } else if entry.mode().is_blob() {
+            out.insert(path, entry.object_id());
+        }
+    }
+}
+
+/// Compute commit-to-commit in-place [`FileDiff`]s for `commit_id` against its
+/// first parent (or the empty tree for a root commit).
+pub fn diff_commit(root: &Path, commit_id: &str, context: usize) -> Result<Vec<FileDiff>, Error> {
+    let (_, repo) = open_trusted(root)?;
+    let oid = gix::ObjectId::from_hex(commit_id.as_bytes()).map_err(|_| Error::Invalid)?;
+    let commit = repo
+        .find_object(oid)
+        .map_err(|_| Error::Head)?
+        .try_into_commit()
+        .map_err(|_| Error::Head)?;
+    let new_tree_id = commit.tree_id().map_err(|_| Error::Status)?.detach();
+    let mut new_blobs = BTreeMap::new();
+    collect_tree_blobs(&repo, new_tree_id, "", &mut new_blobs);
+
+    let mut old_blobs = BTreeMap::new();
+    if let Some(parent_id) = commit.parent_ids().next()
+        && let Ok(parent_obj) = repo.find_object(parent_id.detach())
+        && let Ok(parent_commit) = parent_obj.try_into_commit()
+        && let Ok(parent_tree) = parent_commit.tree_id()
+    {
+        collect_tree_blobs(&repo, parent_tree.detach(), "", &mut old_blobs);
+    }
+
+    let mut all_paths: BTreeMap<&str, (Option<gix::ObjectId>, Option<gix::ObjectId>)> =
+        BTreeMap::new();
+    for (p, id) in &old_blobs {
+        all_paths.entry(p.as_str()).or_default().0 = Some(*id);
+    }
+    for (p, id) in &new_blobs {
+        all_paths.entry(p.as_str()).or_default().1 = Some(*id);
+    }
+
+    let mut diffs = Vec::new();
+    for (path, (old_id, new_id)) in all_paths {
+        if old_id == new_id {
+            continue;
+        }
+        let old_bytes = old_id
+            .and_then(|id| repo.find_object(id).ok().map(|o| o.data.clone()))
+            .unwrap_or_default();
+        let new_bytes = new_id
+            .and_then(|id| repo.find_object(id).ok().map(|o| o.data.clone()))
+            .unwrap_or_default();
+        if old_bytes.len() > MAX_DIFF_BYTES
+            || new_bytes.len() > MAX_DIFF_BYTES
+            || is_binary(&old_bytes)
+            || is_binary(&new_bytes)
+        {
+            diffs.push(FileDiff {
+                path: path.to_owned(),
+                hunks: Vec::new(),
+                additions: 0,
+                deletions: 0,
+                binary: true,
+                worktree_fingerprint: None,
+            });
+            continue;
+        }
+        let old_str = String::from_utf8(old_bytes).unwrap_or_default();
+        let new_str = String::from_utf8(new_bytes).unwrap_or_default();
+        let fd = diff_text(path, &old_str, &new_str, context);
+        if !fd.hunks.is_empty() {
+            diffs.push(fd);
+        }
+    }
+    Ok(diffs)
+}
+
+/// Stage a single hunk from `diff` into the Git index.
+///
+/// Rejects with [`Error::Stale`] without touching the index if the working-tree
+/// file on disk changed since `diff` was computed.
+pub fn stage_hunk(root: &Path, diff: &FileDiff, hunk_index: usize) -> Result<(), Error> {
+    let (canonical, _) = open_trusted(root)?;
+    let rel = validate_rel_path(&diff.path)?;
+    let hunk = diff.hunks.get(hunk_index).ok_or(Error::Invalid)?;
+    if let Some(expected) = diff.worktree_fingerprint {
+        let current = read_disk_file(&canonical, rel).unwrap_or_default();
+        if diff::fingerprint(&current) != expected {
+            return Err(Error::Stale);
+        }
+    }
+    let patch = hunk.to_patch(&diff.path);
+    let mut child = Command::new("git")
+        .current_dir(&canonical)
+        .args(["apply", "--cached", "--unidiff-zero", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| Error::Command)?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(patch.as_bytes())
+            .map_err(|_| Error::Command)?;
+    }
+    let status = child.wait().map_err(|_| Error::Command)?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(Error::Command)
+    }
 }
 
 fn run_git_write(root: &Path, args: &[&str]) -> Result<(), Error> {
