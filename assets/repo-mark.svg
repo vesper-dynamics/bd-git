@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" role="img" aria-labelledby="title">
+  <title id="title">Branching version history</title>
+  <rect x="2" y="2" width="92" height="92" rx="19" fill="#171321" stroke="#342942" stroke-width="2"/>
+  <g fill="none" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M31 29v38M31 51c22 0 30-10 30-22" stroke="#f4f0fc"/>
+    <circle cx="31" cy="22" r="7" fill="#171321" stroke="#bd9bf4"/>
+    <circle cx="31" cy="72" r="7" fill="#171321" stroke="#bd9bf4"/>
+    <circle cx="61" cy="22" r="7" fill="#171321" stroke="#bd9bf4"/>
+    <path d="M74 43v20" stroke="#bd9bf4"/>
+    <path d="M66 53h16" stroke="#bd9bf4"/>
+  </g>
+</svg>

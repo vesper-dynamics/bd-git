@@ -1,6 +1,10 @@
 # bd-git
 
+<img align="right" src="assets/repo-mark.svg" alt="Branching version history" width="96" height="96">
+
 Inspect an explicit, trusted Git worktree from a Rust application. Development version 0.5.0-dev.
+
+Part of the [Baby Dragon](https://github.com/vesper-dynamics/baby-dragon) Rust project family.
 
 `bd_git::inspect(root)` returns the branch display name, full HEAD object ID and two counts at the time of inspection. An unborn branch has no object ID. Detached HEAD has no branch name. The same path may contribute to both counts.
 
