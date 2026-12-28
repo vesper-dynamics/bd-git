@@ -3,11 +3,12 @@
 #![deny(missing_docs)]
 
 pub mod diff;
+mod read;
 pub use diff::{DiffHunk, DiffLine, DiffSpan, FileDiff, LineKind, SpanKind, diff_text};
+use read::{read_disk_file, read_head_blob, read_index_blob};
 
 use std::{
     collections::BTreeMap,
-    fs,
     io::Write,
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
@@ -137,7 +138,7 @@ fn open_trusted(root: &Path) -> Result<(PathBuf, gix::Repository), Error> {
 }
 
 fn validate_rel_path(rel: &str) -> Result<&Path, Error> {
-    if rel.is_empty() || rel.contains('\0') {
+    if rel.is_empty() || rel.chars().any(char::is_control) {
         return Err(Error::Invalid);
     }
     let path = Path::new(rel);
@@ -325,31 +326,6 @@ pub fn inspect_full(root: &Path, commit_limit: usize) -> Result<RepoSnapshot, Er
     })
 }
 
-fn read_head_blob(repo: &gix::Repository, rel_path: &str) -> Option<Vec<u8>> {
-    let head = repo.head().ok()?;
-    let commit = head.id()?.object().ok()?.try_into_commit().ok()?;
-    let tree = commit.tree().ok()?;
-    let entry = tree.lookup_entry_by_path(rel_path).ok()??;
-    let obj = entry.object().ok()?;
-    Some(obj.data.clone())
-}
-
-fn read_index_blob(repo: &gix::Repository, rel_path: &str) -> Option<Vec<u8>> {
-    let index = repo.index_or_empty().ok()?;
-    let entry = index.entry_by_path(rel_path.into())?;
-    let obj = repo.find_object(entry.id).ok()?;
-    Some(obj.data.clone())
-}
-
-fn read_disk_file(root: &Path, rel: &Path) -> Option<Vec<u8>> {
-    let full = root.join(rel);
-    let meta = fs::symlink_metadata(&full).ok()?;
-    if !meta.is_file() || meta.len() as usize > MAX_DIFF_BYTES {
-        return None;
-    }
-    fs::read(full).ok()
-}
-
 fn is_binary(bytes: &[u8]) -> bool {
     bytes.contains(&0) || std::str::from_utf8(bytes).is_err()
 }
@@ -357,7 +333,9 @@ fn is_binary(bytes: &[u8]) -> bool {
 /// Compute a token-aware in-place [`FileDiff`] for `rel_path`.
 ///
 /// When `staged` is true, compares `HEAD` against the index; otherwise compares
-/// the index (falling back to `HEAD`) against the working-tree file on disk.
+/// the index against the working-tree file on disk. A genuinely missing path
+/// is an absent side. Unsupported or failed reads return [`Error::Status`]
+/// rather than displaying them as deletions.
 pub fn diff_file(
     root: &Path,
     rel_path: &str,
@@ -368,15 +346,13 @@ pub fn diff_file(
     let rel = validate_rel_path(rel_path)?;
     let (old_bytes, new_bytes, fp) = if staged {
         (
-            read_head_blob(&repo, rel_path).unwrap_or_default(),
-            read_index_blob(&repo, rel_path).unwrap_or_default(),
+            read_head_blob(&repo, rel_path)?.unwrap_or_default(),
+            read_index_blob(&repo, rel_path)?.unwrap_or_default(),
             None,
         )
     } else {
-        let base = read_index_blob(&repo, rel_path)
-            .or_else(|| read_head_blob(&repo, rel_path))
-            .unwrap_or_default();
-        let disk = read_disk_file(&canonical, rel).unwrap_or_default();
+        let base = read_index_blob(&repo, rel_path)?.unwrap_or_default();
+        let disk = read_disk_file(&canonical, rel)?.unwrap_or_default();
         let fp = Some(diff::fingerprint(&disk));
         (base, disk, fp)
     };
@@ -412,37 +388,37 @@ fn collect_tree_blobs(
     repo: &gix::Repository,
     tree_id: gix::ObjectId,
     prefix: &str,
+    depth: usize,
     out: &mut BTreeMap<String, gix::ObjectId>,
-) {
-    if out.len() >= 2000 {
-        return;
+) -> Result<(), Error> {
+    if depth > 128 {
+        return Err(Error::Status);
     }
-    let Ok(obj) = repo.find_object(tree_id) else {
-        return;
-    };
-    let Ok(tree) = obj.try_into_tree() else {
-        return;
-    };
-    for entry in tree.iter().flatten() {
-        if out.len() >= 2000 {
-            break;
-        }
-        let name = entry.filename().to_string();
+    let obj = repo.find_object(tree_id).map_err(|_| Error::Status)?;
+    let tree = obj.try_into_tree().map_err(|_| Error::Status)?;
+    for entry in tree.iter() {
+        let entry = entry.map_err(|_| Error::Status)?;
+        let name = std::str::from_utf8(entry.filename().as_ref()).map_err(|_| Error::Status)?;
         let path = if prefix.is_empty() {
-            name
+            name.to_owned()
         } else {
             format!("{prefix}/{name}")
         };
         if entry.mode().is_tree() {
-            collect_tree_blobs(repo, entry.object_id(), &path, out);
+            collect_tree_blobs(repo, entry.object_id(), &path, depth + 1, out)?;
         } else if entry.mode().is_blob() {
+            if out.len() >= 2000 {
+                return Err(Error::Status);
+            }
             out.insert(path, entry.object_id());
         }
     }
+    Ok(())
 }
 
 /// Compute commit-to-commit in-place [`FileDiff`]s for `commit_id` against its
-/// first parent (or the empty tree for a root commit).
+/// first parent (or the empty tree for a root commit). If either tree exceeds
+/// the 2,000-file bound or cannot be read completely, return [`Error::Status`].
 pub fn diff_commit(root: &Path, commit_id: &str, context: usize) -> Result<Vec<FileDiff>, Error> {
     let (_, repo) = open_trusted(root)?;
     let oid = gix::ObjectId::from_hex(commit_id.as_bytes()).map_err(|_| Error::Invalid)?;
@@ -453,15 +429,17 @@ pub fn diff_commit(root: &Path, commit_id: &str, context: usize) -> Result<Vec<F
         .map_err(|_| Error::Head)?;
     let new_tree_id = commit.tree_id().map_err(|_| Error::Status)?.detach();
     let mut new_blobs = BTreeMap::new();
-    collect_tree_blobs(&repo, new_tree_id, "", &mut new_blobs);
+    collect_tree_blobs(&repo, new_tree_id, "", 0, &mut new_blobs)?;
 
     let mut old_blobs = BTreeMap::new();
-    if let Some(parent_id) = commit.parent_ids().next()
-        && let Ok(parent_obj) = repo.find_object(parent_id.detach())
-        && let Ok(parent_commit) = parent_obj.try_into_commit()
-        && let Ok(parent_tree) = parent_commit.tree_id()
-    {
-        collect_tree_blobs(&repo, parent_tree.detach(), "", &mut old_blobs);
+    if let Some(parent_id) = commit.parent_ids().next() {
+        let parent = repo
+            .find_object(parent_id.detach())
+            .map_err(|_| Error::Status)?
+            .try_into_commit()
+            .map_err(|_| Error::Status)?;
+        let tree = parent.tree_id().map_err(|_| Error::Status)?.detach();
+        collect_tree_blobs(&repo, tree, "", 0, &mut old_blobs)?;
     }
 
     let mut all_paths: BTreeMap<&str, (Option<gix::ObjectId>, Option<gix::ObjectId>)> =
@@ -478,12 +456,18 @@ pub fn diff_commit(root: &Path, commit_id: &str, context: usize) -> Result<Vec<F
         if old_id == new_id {
             continue;
         }
-        let old_bytes = old_id
-            .and_then(|id| repo.find_object(id).ok().map(|o| o.data.clone()))
-            .unwrap_or_default();
-        let new_bytes = new_id
-            .and_then(|id| repo.find_object(id).ok().map(|o| o.data.clone()))
-            .unwrap_or_default();
+        let blob = |id: Option<gix::ObjectId>| -> Result<Vec<u8>, Error> {
+            let Some(id) = id else {
+                return Ok(Vec::new());
+            };
+            let object = repo.find_object(id).map_err(|_| Error::Status)?;
+            if !object.kind.is_blob() {
+                return Err(Error::Status);
+            }
+            Ok(object.data.clone())
+        };
+        let old_bytes = blob(old_id)?;
+        let new_bytes = blob(new_id)?;
         if old_bytes.len() > MAX_DIFF_BYTES
             || new_bytes.len() > MAX_DIFF_BYTES
             || is_binary(&old_bytes)
@@ -518,7 +502,9 @@ pub fn stage_hunk(root: &Path, diff: &FileDiff, hunk_index: usize) -> Result<(),
     let rel = validate_rel_path(&diff.path)?;
     let hunk = diff.hunks.get(hunk_index).ok_or(Error::Invalid)?;
     if let Some(expected) = diff.worktree_fingerprint {
-        let current = read_disk_file(&canonical, rel).unwrap_or_default();
+        let current = read_disk_file(&canonical, rel)
+            .map_err(|_| Error::Stale)?
+            .unwrap_or_default();
         if diff::fingerprint(&current) != expected {
             return Err(Error::Stale);
         }
@@ -549,6 +535,7 @@ fn run_git_write(root: &Path, args: &[&str]) -> Result<(), Error> {
     let (canonical, _) = open_trusted(root)?;
     let status = Command::new("git")
         .current_dir(&canonical)
+        .arg("--literal-pathspecs")
         .args(args)
         .status()
         .map_err(|_| Error::Command)?;

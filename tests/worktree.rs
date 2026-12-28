@@ -198,3 +198,152 @@ fn diffs_commits_in_place() {
             .any(|l| l.kind == bd_git::LineKind::Modified)
     );
 }
+
+#[test]
+fn unavailable_diff_is_not_a_deletion_or_empty_fingerprint() {
+    use std::os::unix::fs::symlink;
+    let folder = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    git(root, &["init", "-q", "-b", "main"]);
+    fs::create_dir(root.join("nested")).unwrap();
+    fs::write(root.join("nested/note"), "tracked\n").unwrap();
+    git(root, &["add", "nested/note"]);
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Example",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "Seed",
+        ],
+    );
+    fs::remove_file(root.join("nested/note")).unwrap();
+    let deletion = bd_git::diff_file(root, "nested/note", false, 2).unwrap();
+    assert_eq!(deletion.deletions, 1);
+    assert_eq!(deletion.additions, 0);
+    fs::write(root.join("nested/note"), vec![b'x'; 512 * 1024 + 1]).unwrap();
+    assert_eq!(
+        bd_git::diff_file(root, "nested/note", false, 2),
+        Err(bd_git::Error::Status)
+    );
+    let before = fs::read(root.join(".git/index")).unwrap();
+    assert_eq!(
+        bd_git::stage_hunk(root, &deletion, 0),
+        Err(bd_git::Error::Stale)
+    );
+    assert_eq!(fs::read(root.join(".git/index")).unwrap(), before);
+    fs::remove_file(root.join("nested/note")).unwrap();
+    fs::write(outside.path().join("note"), "outside\n").unwrap();
+    symlink(outside.path().join("note"), root.join("nested/note")).unwrap();
+    assert_eq!(
+        bd_git::diff_file(root, "nested/note", false, 2),
+        Err(bd_git::Error::Status)
+    );
+    fs::remove_file(root.join("nested/note")).unwrap();
+    fs::remove_dir(root.join("nested")).unwrap();
+    symlink(outside.path(), root.join("nested")).unwrap();
+    assert_eq!(
+        bd_git::diff_file(root, "nested/note", false, 2),
+        Err(bd_git::Error::Status)
+    );
+    assert_eq!(fs::read(outside.path().join("note")).unwrap(), b"outside\n");
+}
+
+#[test]
+fn unstaged_diff_uses_index_and_rejects_corrupt_index() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    git(root, &["init", "-q", "-b", "main"]);
+    fs::write(root.join("note"), "original\n").unwrap();
+    git(root, &["add", "note"]);
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Example",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "Seed",
+        ],
+    );
+    git(root, &["rm", "--cached", "-q", "note"]);
+    let diff = bd_git::diff_file(root, "note", false, 2).unwrap();
+    assert_eq!((diff.additions, diff.deletions), (1, 0));
+    fs::write(root.join(".git/index"), b"corrupt index fixture").unwrap();
+    assert_eq!(
+        bd_git::diff_file(root, "note", false, 2),
+        Err(bd_git::Error::Status)
+    );
+    assert_eq!(
+        bd_git::diff_file(root, "note", true, 2),
+        Err(bd_git::Error::Status)
+    );
+}
+
+#[test]
+fn selected_path_mutation_does_not_expand_glob_or_magic() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    git(root, &["init", "-q", "-b", "main"]);
+    fs::write(root.join("one*"), "selected").unwrap();
+    fs::write(root.join("one-other"), "not selected").unwrap();
+    fs::write(root.join(":(glob)*"), "magic-looking filename").unwrap();
+    bd_git::stage(root, "one*").unwrap();
+    let snapshot = bd_git::inspect_full(root, 1).unwrap();
+    assert_eq!(snapshot.status.staged, 1);
+    assert!(
+        snapshot
+            .files
+            .iter()
+            .any(|f| f.path == "one*" && f.staged.is_some())
+    );
+    assert!(
+        snapshot
+            .files
+            .iter()
+            .any(|f| f.path == "one-other" && f.staged.is_none())
+    );
+    bd_git::stage(root, ":(glob)*").unwrap();
+    let snapshot = bd_git::inspect_full(root, 1).unwrap();
+    assert_eq!(snapshot.status.staged, 2);
+    assert!(
+        snapshot
+            .files
+            .iter()
+            .any(|f| f.path == "one-other" && f.staged.is_none())
+    );
+}
+
+#[test]
+fn oversized_commit_tree_fails_instead_of_reporting_partial_deletions() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    git(root, &["init", "-q", "-b", "main"]);
+    for i in 0..2001 {
+        fs::write(root.join(format!("file-{i:04}")), "fixture").unwrap();
+    }
+    git(root, &["add", "."]);
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Example",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "Large tree",
+        ],
+    );
+    let head = bd_git::inspect(root).unwrap().head.unwrap();
+    assert_eq!(
+        bd_git::diff_commit(root, &head, 3),
+        Err(bd_git::Error::Status)
+    );
+}
