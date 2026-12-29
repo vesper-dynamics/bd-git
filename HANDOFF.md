@@ -15,3 +15,21 @@ Git operations use literal pathspecs. Synthetic tests verify deletion versus
 unavailable content, ancestor symlink refusal, stale stage rejection, corrupt
 index handling, large tree refusal and exact glob-looking filenames. The read
 checks assume a trusted local worktree, not a hostile concurrent filesystem.
+
+## Reviewed Git workflows
+The workflow module separates bounded local Git queries, state guards and
+typed reviewed mutations. Remote names, tracking branches and current
+divergence are read without fetching. Explicit plans cover fetch, push,
+fast-forward-only pull, merge/rebase with local or cached upstream branches,
+tracking branch creation, merged branch deletion, amend, cherry-pick, revert,
+stash inspect/apply/pop/drop/save, local tags, conflict-side restore and
+continue/abort/skip. An exact remote lease is required for the separate
+rewrite operation; normal push never forces. Plans bind their resolved ref,
+index and worktree review; changed input/remote configuration refuses action.
+Git's own normal auth, output and hooks still apply in the trusted worktree.
+
+Real tests used two disposable worktrees and a local bare repository, including
+non-fast-forward push/pull refusal, stale lease refusal, merge and rebase
+conflicts, editor-path link refusal, and hunk stage/unstage with the worktree
+unchanged. The read cap is 8 MiB per query. The guard is not an atomic lock
+against concurrent Git processes. No real remote was contacted in tests.

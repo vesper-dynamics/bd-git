@@ -4,6 +4,7 @@
 
 pub mod diff;
 mod read;
+pub mod workflow;
 pub use diff::{DiffHunk, DiffLine, DiffSpan, FileDiff, LineKind, SpanKind, diff_text};
 use read::{read_disk_file, read_head_blob, read_index_blob};
 
@@ -11,7 +12,7 @@ use std::{
     collections::BTreeMap,
     io::Write,
     path::{Component, Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
 };
 
 const MAX_DIFF_BYTES: usize = 512 * 1024;
@@ -509,22 +510,52 @@ pub fn stage_hunk(root: &Path, diff: &FileDiff, hunk_index: usize) -> Result<(),
             return Err(Error::Stale);
         }
     }
-    let patch = hunk.to_patch(&diff.path);
-    let mut child = Command::new("git")
-        .current_dir(&canonical)
-        .args(["apply", "--cached", "--unidiff-zero", "-"])
+    if diff.binary || diff.worktree_fingerprint.is_none() {
+        return Err(Error::Invalid);
+    }
+    apply_index_patch(&canonical, &hunk.to_patch(&diff.path), false)
+}
+
+/// Unstage one reviewed hunk without touching the working tree. The current
+/// staged diff must still equal the review, including the chosen context.
+pub fn unstage_hunk(
+    root: &Path,
+    diff: &FileDiff,
+    hunk_index: usize,
+    context: usize,
+) -> Result<(), Error> {
+    let (canonical, _) = open_trusted(root)?;
+    validate_rel_path(&diff.path)?;
+    if diff.binary || diff.worktree_fingerprint.is_some() {
+        return Err(Error::Invalid);
+    }
+    if diff_file(&canonical, &diff.path, true, context)? != *diff {
+        return Err(Error::Stale);
+    }
+    let hunk = diff.hunks.get(hunk_index).ok_or(Error::Invalid)?;
+    apply_index_patch(&canonical, &hunk.to_patch(&diff.path), true)
+}
+
+fn apply_index_patch(canonical: &Path, patch: &str, reverse: bool) -> Result<(), Error> {
+    let mut command = workflow::command(canonical);
+    command.args(["apply", "--cached", "--unidiff-zero"]);
+    if reverse {
+        command.arg("--reverse");
+    }
+    let mut child = command
+        .arg("-")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| Error::Command)?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(patch.as_bytes())
-            .map_err(|_| Error::Command)?;
-    }
+    let Some(mut stdin) = child.stdin.take() else {
+        return Err(Error::Command);
+    };
+    let wrote = stdin.write_all(patch.as_bytes());
+    drop(stdin);
     let status = child.wait().map_err(|_| Error::Command)?;
-    if status.success() {
+    if status.success() && wrote.is_ok() {
         Ok(())
     } else {
         Err(Error::Command)
@@ -533,9 +564,7 @@ pub fn stage_hunk(root: &Path, diff: &FileDiff, hunk_index: usize) -> Result<(),
 
 fn run_git_write(root: &Path, args: &[&str]) -> Result<(), Error> {
     let (canonical, _) = open_trusted(root)?;
-    let status = Command::new("git")
-        .current_dir(&canonical)
-        .arg("--literal-pathspecs")
+    let status = workflow::command(&canonical)
         .args(args)
         .status()
         .map_err(|_| Error::Command)?;
@@ -544,6 +573,25 @@ fn run_git_write(root: &Path, args: &[&str]) -> Result<(), Error> {
     } else {
         Err(Error::Command)
     }
+}
+
+/// Resolve a user-selected regular file within the trusted worktree for an
+/// external editor. Symlink ancestors and symlink targets are refused.
+pub fn editable_file(root: &Path, rel: &str) -> Result<PathBuf, Error> {
+    let (mut path, _) = open_trusted(root)?;
+    let mut components = validate_rel_path(rel)?.components().peekable();
+    while let Some(part) = components.next() {
+        path.push(part.as_os_str());
+        let metadata = std::fs::symlink_metadata(&path).map_err(|_| Error::Invalid)?;
+        if components.peek().is_some() {
+            if !metadata.is_dir() {
+                return Err(Error::Invalid);
+            }
+        } else if !metadata.is_file() {
+            return Err(Error::Invalid);
+        }
+    }
+    Ok(path)
 }
 
 /// Stage one repository-relative path into the index.

@@ -18,3 +18,17 @@ Pass the worktree root. An invalid path, bare repository or failed comparison re
 [gitoxide](https://docs.rs/gix/0.91.0/gix/) supplies the implementation via gix 0.91 with status and both object hash features. Its manifest offers MIT or Apache-2.0. The adapter opens with isolated settings and requests untracked files explicitly. See [trusted inputs](SECURITY.md).
 
 Run `./scripts/check` with Rust 1.100.1 and Git on Linux. The [worktree fixture](tests/worktree.rs) uses a disposable home. See [review design](docs/review.md) for the intended GUI and terminal contracts.
+
+## Reviewed Git actions
+
+`workflow::catalog(root)` reads local tracking, remote names, cached
+divergence, stashes, tags and unresolved integration state. No network
+operation occurs until a client explicitly reviews and executes a typed
+`workflow::Operation` via `workflow::prepare`. Remote sync, branch
+integration, stash changes, amend/cherry-pick/revert, local tags and conflict
+recovery use Git's normal executable with literal arguments. The review
+rechecks resolved refs and the relevant repository snapshot immediately
+before execution; an exact-lease history rewrite is separate from push.
+The client releases its terminal lease before executing Git, so normal
+authentication and progress remain available. See [security](SECURITY.md)
+and [real disposable workflow tests](tests/workflow.rs).
