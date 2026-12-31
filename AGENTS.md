@@ -1,9 +1,15 @@
 # Working on bd-git
 
-Inspect a trusted Git worktree through gix.
+Inspect a trusted Git worktree through gix and run reviewed Git operations.
 
-Read [the checkpoint](HANDOFF.md) and check `git status -sb` and recent commits. Preserve unrelated work. Start at [the owner](src/lib.rs) and [the focused check](tests/worktree.rs). Run `cargo test --locked --test worktree`.
+Follow the [shared rules](../baby-dragon/AGENTS.md). [HANDOFF.md](HANDOFF.md) says what is true now.
 
-Preserve Git’s index and worktree. Keep staged entries separate from worktree entries. Any failed comparison must fail the read.
+**Start in** [src/lib.rs](src/lib.rs) and [tests/worktree.rs](tests/worktree.rs).
 
-Use a module ownership header, document public contracts and follow Rustfmt. Test synthetic inputs and the affected consumer. Run `./scripts/check`, review staged changes and use `Agent:` and `Requested-by:` trailers. Keep commits local unless publication is authorized.
+**Rules here**
+
+- Reads preserve Git's index and worktree. Keep staged entries separate from worktree entries.
+- Any failed comparison must fail the read.
+- Mutations are typed, reviewed plans that refuse changed state. Normal push never forces.
+
+**Focused check** `cargo test --locked --test worktree`
