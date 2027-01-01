@@ -6,7 +6,7 @@ Updated 2026-12-31.
 
 - Reads status, comparisons, history and divergence through gix without fetching.
 - Reviewed plans cover everyday operations, from staging hunks to rebase and
-  stash. Changed input refuses to run. Used by Spool, Synweft and Edit.
+  stash. Changed input refuses to run. Used by Spool, bd-vcs and Edit.
 
 ## Broken or untested
 

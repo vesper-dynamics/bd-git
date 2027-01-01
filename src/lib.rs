@@ -1,5 +1,5 @@
 //! Local Git inspection, in-place inline diffs, and explicit repository actions
-//! for Baby Dragon terminal (`spool`) and desktop (`synweft`) applications.
+//! for Baby Dragon terminal (`spool`) and desktop (`bd-vcs`) applications.
 #![deny(missing_docs)]
 
 pub mod diff;
