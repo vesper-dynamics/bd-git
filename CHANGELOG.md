@@ -1,5 +1,9 @@
 # Changes
 
+## 0.7.1 · Unreleased
+
+- Add `names::head` and `names::references`: the branch and the reference names of a worktree from Git's own small files, for a prompt that cannot wait for a Git process. They need neither gix nor the `git` program.
+
 ## 0.7.0 · Unreleased
 
 Everyday Git operations for both clients, exact paths, and protection for work that an operation removes.

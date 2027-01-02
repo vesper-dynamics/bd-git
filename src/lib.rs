@@ -12,9 +12,11 @@
 //! - Start with [`discover`], [`init`] or [`clone`](fn@clone).
 //!
 //! The default `repository` feature holds everything except [`report`], which
-//! needs only the Git program. A reader of Git's text can leave gix out.
+//! needs only the Git program, and [`names`], which needs only the files. A
+//! reader of these can leave gix out.
 #![deny(missing_docs)]
 
+pub mod names;
 pub mod report;
 
 #[cfg(feature = "repository")]

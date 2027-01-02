@@ -2,7 +2,7 @@
 
 <img align="right" src="assets/repo-mark.svg" alt="Branching version history" width="96" height="96">
 
-Git for Baby Dragon applications. It owns every Git command; [Spool](https://github.com/vesper-dynamics/spool) in the terminal and [bd-vcs](https://github.com/vesper-dynamics/bd-vcs) on the desktop draw what it returns. Development version 0.7.0.
+Git for Baby Dragon applications. It owns every Git command; [Spool](https://github.com/vesper-dynamics/spool) in the terminal and [bd-vcs](https://github.com/vesper-dynamics/bd-vcs) on the desktop draw what it returns. Development version 0.7.1.
 
 Part of the [Baby Dragon](https://github.com/vesper-dynamics/baby-dragon) Rust project family.
 
@@ -16,6 +16,7 @@ Part of the [Baby Dragon](https://github.com/vesper-dynamics/baby-dragon) Rust p
 | `history(root, &options)` | Commits of any reference or file, page by page |
 | `diff_file`, `diff_commit`, `diff_stash` | Token-level changes with Git's exact bytes behind each hunk |
 | `conflict(root, &path)` | Both sides, their base and the file on disk |
+| `names::head(path)`, `names::references(path)` | The branch and reference names for a shell prompt, without starting Git |
 
 Reads never fetch and never write, not even Git's index. A failed read is an error, never a partial result. Paths are `RepoPath`: the exact bytes Git uses, shown with escapes when a name contains controls or is not UTF-8.
 

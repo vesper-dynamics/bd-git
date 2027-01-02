@@ -9,6 +9,8 @@ Updated 2027-01-02.
 - Operations are reviewed, prepared again just before they run, and refused if
   anything changed. Work they remove is kept under `refs/bd-git/recovery/`.
 - `actions` decides what both clients offer.
+- `names` gives Weft's prompt and completion the branch and references without gix
+  or a Git process. It does not read the `reftable` format.
 - [tests/safety.rs](tests/safety.rs) covers lost work, odd paths, line endings,
   concurrent edits and stops. [tests/setup.rs](tests/setup.rs) covers clone,
   worktrees, remotes and patches with local remotes.
