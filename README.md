@@ -2,7 +2,7 @@
 
 <img align="right" src="assets/repo-mark.svg" alt="Branching version history" width="96" height="96">
 
-Inspect an explicit, trusted Git worktree from a Rust application. Development version 0.5.0-dev.
+Inspect an explicit, trusted Git worktree from a Rust application. Development version 0.5.0.
 
 Part of the [Baby Dragon](https://github.com/vesper-dynamics/baby-dragon) Rust project family.
 
