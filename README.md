@@ -6,6 +6,11 @@ Git for Baby Dragon applications. It owns every Git command; [Spool](https://git
 
 Part of the [Baby Dragon](https://github.com/vesper-dynamics/baby-dragon) Rust project family.
 
+[Git](https://git-scm.com/) supplies exact status, patches, history and command
+execution; [Gitoxide](https://github.com/GitoxideLabs/gitoxide) (`gix`) opens and
+identifies repositories. bd-git implements the shared token-aware inline diff
+view, reviewed operations and recovery checks.
+
 ## Reading
 
 | Function | Result |
@@ -54,6 +59,8 @@ The copies stay until someone deletes them. `git log --all` shows them and `git 
 
 Reordering commits in a rebase, submodule management, LFS and setting up signing are left to Git. Repositories with reftable storage are refused with an explanation. A patch over 8 MiB is reported as too long to show.
 
-Without the default `repository` feature only `report` remains, which returns the text Git prints for status and diff, and gix is not a dependency.
+Without the default `repository` feature, `names` reads branch and reference names
+without starting Git, and `report` returns Git status and diff text. Neither
+requires gix.
 
 Run `./scripts/check` with Rust 1.100.1 and Git on Linux. See [trust boundary](SECURITY.md) and [review design](docs/review.md).
