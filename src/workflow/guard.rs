@@ -42,7 +42,7 @@ pub(super) fn check_stash(c: &Catalog, s: &Stash) -> Result<(), Error> {
     }
 }
 pub(super) fn guard_bytes(bytes: &[u8]) -> u64 {
-    crate::diff::fingerprint(bytes)
+    crate::diff::fnv1a(bytes)
 }
 pub(super) fn remote_guard(root: &Path, remote: &str) -> Result<Vec<u64>, Error> {
     // Do not retain URLs in Review or expose them through UI/debug.

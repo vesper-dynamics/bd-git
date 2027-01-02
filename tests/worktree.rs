@@ -1,4 +1,5 @@
 //! Compare gix observations with states constructed by Git in a disposable home.
+use bd_git::Comparison;
 use std::{fs, path::Path, process::Command};
 
 fn git(root: &Path, args: &[&str]) {
@@ -20,17 +21,17 @@ fn git(root: &Path, args: &[&str]) {
 fn follows_external_git_without_staging() {
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
-    assert!(bd_git::inspect(root).is_err());
+    assert!(bd_git::inspect(root, 0).is_err());
     git(root, &["init", "-q", "-b", "main"]);
-    let status = bd_git::inspect(root).unwrap();
+    let status = bd_git::inspect(root, 0).unwrap().status;
     assert_eq!(status.branch.as_deref(), Some("main"));
     assert!(status.head.is_none());
     fs::write(root.join("sample"), "before").unwrap();
-    assert_eq!(bd_git::inspect(root).unwrap().worktree, 1);
+    assert_eq!(bd_git::inspect(root, 0).unwrap().status.worktree, 1);
     git(root, &["add", "sample"]);
     let index = fs::read(root.join(".git/index")).unwrap();
     fs::write(root.join("sample"), "after edit").unwrap();
-    let status = bd_git::inspect(root).unwrap();
+    let status = bd_git::inspect(root, 0).unwrap().status;
     assert_eq!((status.staged, status.worktree), (1, 1));
     assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
     git(
@@ -46,13 +47,13 @@ fn follows_external_git_without_staging() {
         ],
     );
     git(root, &["checkout", "-q", "--detach"]);
-    let status = bd_git::inspect(root).unwrap();
+    let status = bd_git::inspect(root, 0).unwrap().status;
     assert!(status.branch.is_none() && status.head.is_some());
     assert_eq!((status.staged, status.worktree), (0, 1));
 }
 
 #[test]
-fn inspect_full_diffs_in_place_and_stages_files() {
+fn inspection_diffs_in_place_and_stages_files() {
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
     git(root, &["init", "-q", "-b", "main"]);
@@ -72,7 +73,7 @@ fn inspect_full_diffs_in_place_and_stages_files() {
     );
 
     fs::write(root.join("note.md"), "# Title\nHello spool\n").unwrap();
-    let snap = bd_git::inspect_full(root, 10).unwrap();
+    let snap = bd_git::inspect(root, 10).unwrap();
     assert_eq!(snap.status.branch.as_deref(), Some("main"));
     assert_eq!(snap.files.len(), 1);
     assert_eq!(snap.files[0].path, "note.md");
@@ -82,7 +83,7 @@ fn inspect_full_diffs_in_place_and_stages_files() {
     assert_eq!(snap.commits.len(), 1);
     assert_eq!(snap.commits[0].summary, "Initial commit");
 
-    let diff = bd_git::diff_file(root, "note.md", false, 2).unwrap();
+    let diff = bd_git::diff_file(root, "note.md", Comparison::Worktree, 2).unwrap();
     assert_eq!(diff.additions, 1);
     assert_eq!(diff.deletions, 1);
     assert!(
@@ -93,10 +94,10 @@ fn inspect_full_diffs_in_place_and_stages_files() {
     );
 
     bd_git::stage(root, "note.md").unwrap();
-    let staged_diff = bd_git::diff_file(root, "note.md", true, 2).unwrap();
+    let staged_diff = bd_git::diff_file(root, "note.md", Comparison::Staged, 2).unwrap();
     assert_eq!(staged_diff.additions, 1);
     bd_git::unstage(root, "note.md").unwrap();
-    assert_eq!(bd_git::inspect(root).unwrap().staged, 0);
+    assert_eq!(bd_git::inspect(root, 0).unwrap().status.staged, 0);
 }
 
 #[test]
@@ -129,13 +130,13 @@ fn stages_single_hunk_and_rejects_stale_disk_edits() {
         .replace("line 2\n", "line TWO\n")
         .replace("line 19\n", "line NINETEEN\n");
     fs::write(root.join("multi.txt"), &edited).unwrap();
-    let diff = bd_git::diff_file(root, "multi.txt", false, 1).unwrap();
+    let diff = bd_git::diff_file(root, "multi.txt", Comparison::Worktree, 1).unwrap();
     assert_eq!(diff.hunks.len(), 2);
 
     // Stage only hunk 0: hunk 0 becomes staged, hunk 1 remains unstaged.
     bd_git::stage_hunk(root, &diff, 0).unwrap();
-    let staged = bd_git::diff_file(root, "multi.txt", true, 1).unwrap();
-    let remaining = bd_git::diff_file(root, "multi.txt", false, 1).unwrap();
+    let staged = bd_git::diff_file(root, "multi.txt", Comparison::Staged, 1).unwrap();
+    let remaining = bd_git::diff_file(root, "multi.txt", Comparison::Worktree, 1).unwrap();
     assert_eq!(staged.hunks.len(), 1);
     assert_eq!(remaining.hunks.len(), 1);
 
@@ -186,7 +187,7 @@ fn diffs_commits_in_place() {
             "Second",
         ],
     );
-    let snap = bd_git::inspect_full(root, 10).unwrap();
+    let snap = bd_git::inspect(root, 10).unwrap();
     assert_eq!(snap.commits.len(), 2);
     let diffs = bd_git::diff_commit(root, &snap.commits[0].id, 2).unwrap();
     assert_eq!(diffs.len(), 1);
@@ -222,12 +223,12 @@ fn unavailable_diff_is_not_a_deletion_or_empty_fingerprint() {
         ],
     );
     fs::remove_file(root.join("nested/note")).unwrap();
-    let deletion = bd_git::diff_file(root, "nested/note", false, 2).unwrap();
+    let deletion = bd_git::diff_file(root, "nested/note", Comparison::Worktree, 2).unwrap();
     assert_eq!(deletion.deletions, 1);
     assert_eq!(deletion.additions, 0);
     fs::write(root.join("nested/note"), vec![b'x'; 512 * 1024 + 1]).unwrap();
     assert_eq!(
-        bd_git::diff_file(root, "nested/note", false, 2),
+        bd_git::diff_file(root, "nested/note", Comparison::Worktree, 2),
         Err(bd_git::Error::Status)
     );
     let before = fs::read(root.join(".git/index")).unwrap();
@@ -240,14 +241,14 @@ fn unavailable_diff_is_not_a_deletion_or_empty_fingerprint() {
     fs::write(outside.path().join("note"), "outside\n").unwrap();
     symlink(outside.path().join("note"), root.join("nested/note")).unwrap();
     assert_eq!(
-        bd_git::diff_file(root, "nested/note", false, 2),
+        bd_git::diff_file(root, "nested/note", Comparison::Worktree, 2),
         Err(bd_git::Error::Status)
     );
     fs::remove_file(root.join("nested/note")).unwrap();
     fs::remove_dir(root.join("nested")).unwrap();
     symlink(outside.path(), root.join("nested")).unwrap();
     assert_eq!(
-        bd_git::diff_file(root, "nested/note", false, 2),
+        bd_git::diff_file(root, "nested/note", Comparison::Worktree, 2),
         Err(bd_git::Error::Status)
     );
     assert_eq!(fs::read(outside.path().join("note")).unwrap(), b"outside\n");
@@ -273,15 +274,15 @@ fn unstaged_diff_uses_index_and_rejects_corrupt_index() {
         ],
     );
     git(root, &["rm", "--cached", "-q", "note"]);
-    let diff = bd_git::diff_file(root, "note", false, 2).unwrap();
+    let diff = bd_git::diff_file(root, "note", Comparison::Worktree, 2).unwrap();
     assert_eq!((diff.additions, diff.deletions), (1, 0));
     fs::write(root.join(".git/index"), b"corrupt index fixture").unwrap();
     assert_eq!(
-        bd_git::diff_file(root, "note", false, 2),
+        bd_git::diff_file(root, "note", Comparison::Worktree, 2),
         Err(bd_git::Error::Status)
     );
     assert_eq!(
-        bd_git::diff_file(root, "note", true, 2),
+        bd_git::diff_file(root, "note", Comparison::Staged, 2),
         Err(bd_git::Error::Status)
     );
 }
@@ -295,7 +296,7 @@ fn selected_path_mutation_does_not_expand_glob_or_magic() {
     fs::write(root.join("one-other"), "not selected").unwrap();
     fs::write(root.join(":(glob)*"), "magic-looking filename").unwrap();
     bd_git::stage(root, "one*").unwrap();
-    let snapshot = bd_git::inspect_full(root, 1).unwrap();
+    let snapshot = bd_git::inspect(root, 1).unwrap();
     assert_eq!(snapshot.status.staged, 1);
     assert!(
         snapshot
@@ -310,7 +311,7 @@ fn selected_path_mutation_does_not_expand_glob_or_magic() {
             .any(|f| f.path == "one-other" && f.staged.is_none())
     );
     bd_git::stage(root, ":(glob)*").unwrap();
-    let snapshot = bd_git::inspect_full(root, 1).unwrap();
+    let snapshot = bd_git::inspect(root, 1).unwrap();
     assert_eq!(snapshot.status.staged, 2);
     assert!(
         snapshot
@@ -341,7 +342,7 @@ fn oversized_commit_tree_fails_instead_of_reporting_partial_deletions() {
             "Large tree",
         ],
     );
-    let head = bd_git::inspect(root).unwrap().head.unwrap();
+    let head = bd_git::inspect(root, 0).unwrap().status.head.unwrap();
     assert_eq!(
         bd_git::diff_commit(root, &head, 3),
         Err(bd_git::Error::Status)

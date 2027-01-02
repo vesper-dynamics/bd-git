@@ -2,10 +2,12 @@
 //! for Baby Dragon terminal (`spool`) and desktop (`bd-vcs`) applications.
 #![deny(missing_docs)]
 
-pub mod diff;
+mod diff;
 mod read;
 pub mod workflow;
-pub use diff::{DiffHunk, DiffLine, DiffSpan, FileDiff, LineKind, SpanKind, diff_text};
+pub use diff::{
+    DiffHunk, DiffLine, DiffSpan, FileDiff, Fingerprint, LineKind, SpanKind, diff_text,
+};
 use read::{read_disk_file, read_head_blob, read_index_blob};
 
 use std::{
@@ -28,6 +30,15 @@ pub struct Status {
     pub staged: usize,
     /// Changes from the index to disk, including untracked files.
     pub worktree: usize,
+}
+
+/// Which two sides of a worktree a file comparison reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Comparison {
+    /// The index against the file on disk, including untracked files.
+    Worktree,
+    /// HEAD against the index.
+    Staged,
 }
 
 /// Classification of a file change in the index or working tree.
@@ -97,7 +108,7 @@ pub struct CommitSummary {
 
 /// Full read-only snapshot of a trusted local Git worktree.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RepoSnapshot {
+pub struct Snapshot {
     /// Summary counts and HEAD/branch identity.
     pub status: Status,
     /// Sorted list of staged, unstaged, and untracked files.
@@ -126,6 +137,22 @@ pub enum Error {
     /// Explicit Git mutation command failed.
     Command,
 }
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Open => "the repository could not be opened",
+            Self::Root => "the path is not the root of a Git worktree",
+            Self::Head => "HEAD or the commit could not be read",
+            Self::Status => "the repository could not be read completely",
+            Self::Invalid => "the request is not valid for this repository",
+            Self::Stale => "the repository changed since it was reviewed",
+            Self::Command => "Git reported a failure",
+        })
+    }
+}
+
+impl std::error::Error for Error {}
 
 fn open_trusted(root: &Path) -> Result<(PathBuf, gix::Repository), Error> {
     let canonical = root.canonicalize().map_err(|_| Error::Open)?;
@@ -166,35 +193,12 @@ fn validate_ref_label(name: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// Inspect one explicit, trusted local worktree without discovering ancestors.
-/// Uses isolated gix configuration. Repository-local config and attributes still apply.
-pub fn inspect(root: &Path) -> Result<Status, Error> {
-    let (_, repo) = open_trusted(root)?;
-    let head = repo.head().map_err(|_| Error::Head)?;
-    let mut result = Status {
-        branch: head.referent_name().map(|name| name.shorten().to_string()),
-        head: head.id().map(|id| id.to_string()),
-        staged: 0,
-        worktree: 0,
-    };
-
-    let changes = repo
-        .status(gix::progress::Discard)
-        .map_err(|_| Error::Status)?
-        .untracked_files(gix::status::UntrackedFiles::Files)
-        .into_iter([])
-        .map_err(|_| Error::Status)?;
-    for change in changes {
-        match change.map_err(|_| Error::Status)? {
-            gix::status::Item::TreeIndex(_) => result.staged += 1,
-            gix::status::Item::IndexWorktree(_) => result.worktree += 1,
-        }
-    }
-    Ok(result)
-}
-
-/// Inspect status, changed files, local branches, and recent commits in one pass via `gix`.
-pub fn inspect_full(root: &Path, commit_limit: usize) -> Result<RepoSnapshot, Error> {
+/// Inspect status, changed files, local branches and up to `commit_limit` recent
+/// commits (at most 200) of one explicit, trusted local worktree.
+///
+/// Ancestors are not searched. Global configuration is ignored, while
+/// repository-local configuration and attributes still apply. Nothing is written.
+pub fn inspect(root: &Path, commit_limit: usize) -> Result<Snapshot, Error> {
     let (_, repo) = open_trusted(root)?;
     let head = repo.head().map_err(|_| Error::Head)?;
     let current_branch = head.referent_name().map(|name| name.shorten().to_string());
@@ -319,7 +323,7 @@ pub fn inspect_full(root: &Path, commit_limit: usize) -> Result<RepoSnapshot, Er
         }
     }
 
-    Ok(RepoSnapshot {
+    Ok(Snapshot {
         status,
         files,
         branches,
@@ -333,29 +337,28 @@ fn is_binary(bytes: &[u8]) -> bool {
 
 /// Compute a token-aware in-place [`FileDiff`] for `rel_path`.
 ///
-/// When `staged` is true, compares `HEAD` against the index; otherwise compares
-/// the index against the working-tree file on disk. A genuinely missing path
-/// is an absent side. Unsupported or failed reads return [`Error::Status`]
+/// A genuinely missing path is an absent side. Unsupported or failed reads return [`Error::Status`]
 /// rather than displaying them as deletions.
 pub fn diff_file(
     root: &Path,
     rel_path: &str,
-    staged: bool,
+    comparison: Comparison,
     context: usize,
 ) -> Result<FileDiff, Error> {
     let (canonical, repo) = open_trusted(root)?;
     let rel = validate_rel_path(rel_path)?;
-    let (old_bytes, new_bytes, fp) = if staged {
-        (
+    let (old_bytes, new_bytes, fp) = match comparison {
+        Comparison::Staged => (
             read_head_blob(&repo, rel_path)?.unwrap_or_default(),
             read_index_blob(&repo, rel_path)?.unwrap_or_default(),
             None,
-        )
-    } else {
-        let base = read_index_blob(&repo, rel_path)?.unwrap_or_default();
-        let disk = read_disk_file(&canonical, rel)?.unwrap_or_default();
-        let fp = Some(diff::fingerprint(&disk));
-        (base, disk, fp)
+        ),
+        Comparison::Worktree => {
+            let base = read_index_blob(&repo, rel_path)?.unwrap_or_default();
+            let disk = read_disk_file(&canonical, rel)?.unwrap_or_default();
+            let fp = Some(Fingerprint::of(&disk));
+            (base, disk, fp)
+        }
     };
 
     if old_bytes.len() > MAX_DIFF_BYTES || new_bytes.len() > MAX_DIFF_BYTES {
@@ -366,6 +369,7 @@ pub fn diff_file(
             deletions: 0,
             binary: true,
             worktree_fingerprint: fp,
+            context,
         });
     }
     if is_binary(&old_bytes) || is_binary(&new_bytes) {
@@ -376,6 +380,7 @@ pub fn diff_file(
             deletions: 0,
             binary: true,
             worktree_fingerprint: fp,
+            context,
         });
     }
     let old_str = String::from_utf8(old_bytes).unwrap_or_default();
@@ -481,6 +486,7 @@ pub fn diff_commit(root: &Path, commit_id: &str, context: usize) -> Result<Vec<F
                 deletions: 0,
                 binary: true,
                 worktree_fingerprint: None,
+                context,
             });
             continue;
         }
@@ -506,7 +512,7 @@ pub fn stage_hunk(root: &Path, diff: &FileDiff, hunk_index: usize) -> Result<(),
         let current = read_disk_file(&canonical, rel)
             .map_err(|_| Error::Stale)?
             .unwrap_or_default();
-        if diff::fingerprint(&current) != expected {
+        if Fingerprint::of(&current) != expected {
             return Err(Error::Stale);
         }
     }
@@ -517,19 +523,14 @@ pub fn stage_hunk(root: &Path, diff: &FileDiff, hunk_index: usize) -> Result<(),
 }
 
 /// Unstage one reviewed hunk without touching the working tree. The current
-/// staged diff must still equal the review, including the chosen context.
-pub fn unstage_hunk(
-    root: &Path,
-    diff: &FileDiff,
-    hunk_index: usize,
-    context: usize,
-) -> Result<(), Error> {
+/// staged diff must still equal the review.
+pub fn unstage_hunk(root: &Path, diff: &FileDiff, hunk_index: usize) -> Result<(), Error> {
     let (canonical, _) = open_trusted(root)?;
     validate_rel_path(&diff.path)?;
     if diff.binary || diff.worktree_fingerprint.is_some() {
         return Err(Error::Invalid);
     }
-    if diff_file(&canonical, &diff.path, true, context)? != *diff {
+    if diff_file(&canonical, &diff.path, Comparison::Staged, diff.context)? != *diff {
         return Err(Error::Stale);
     }
     let hunk = diff.hunks.get(hunk_index).ok_or(Error::Invalid)?;

@@ -1,6 +1,6 @@
 //! Real disposable Git integration fixtures. No network, host repository or credentials.
 use bd_git::{
-    Error,
+    Comparison, Error,
     workflow::{self, ConflictSide, Integration, Operation},
 };
 use std::{fs, path::Path, process::Command};
@@ -309,14 +309,14 @@ fn reviewed_hunk_unstage_keeps_worktree_and_editor_refuses_symlink() {
         .replace("line 1\n", "first changed\n")
         .replace("line 25\n", "last changed\n");
     fs::write(root.join("long.txt"), &edited).unwrap();
-    let diff = bd_git::diff_file(root, "long.txt", false, 3).unwrap();
+    let diff = bd_git::diff_file(root, "long.txt", Comparison::Worktree, 3).unwrap();
     assert_eq!(diff.hunks.len(), 2);
     bd_git::stage_hunk(root, &diff, 0).unwrap();
-    let staged = bd_git::diff_file(root, "long.txt", true, 3).unwrap();
-    bd_git::unstage_hunk(root, &staged, 0, 3).unwrap();
+    let staged = bd_git::diff_file(root, "long.txt", Comparison::Staged, 3).unwrap();
+    bd_git::unstage_hunk(root, &staged, 0).unwrap();
     assert_eq!(git(root, &["diff", "--cached", "--name-only"]), "");
     assert_eq!(fs::read_to_string(root.join("long.txt")).unwrap(), edited);
-    assert_eq!(bd_git::unstage_hunk(root, &staged, 0, 3), Err(Error::Stale));
+    assert_eq!(bd_git::unstage_hunk(root, &staged, 0), Err(Error::Stale));
     assert_eq!(
         bd_git::editable_file(root, "long.txt").unwrap(),
         root.join("long.txt")

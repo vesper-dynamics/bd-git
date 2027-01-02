@@ -144,13 +144,26 @@ pub struct FileDiff {
     pub deletions: usize,
     /// True when either side contained NUL bytes or non-UTF-8 binary data.
     pub binary: bool,
-    /// FNV-1a 64-bit fingerprint of working-tree bytes when this unstaged diff
-    /// was computed, used by `stage_hunk` to reject stale disk edits.
-    pub worktree_fingerprint: Option<u64>,
+    /// Fingerprint of the working-tree bytes when this unstaged diff was
+    /// computed, used by `stage_hunk` to reject stale disk edits.
+    pub worktree_fingerprint: Option<Fingerprint>,
+    /// Context lines requested when this diff was computed.
+    pub context: usize,
 }
 
-/// Deterministic 64-bit FNV-1a fingerprint used to detect on-disk file changes.
-pub fn fingerprint(bytes: &[u8]) -> u64 {
+/// Content fingerprint that detects later edits; it is not cryptographic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Fingerprint(u64);
+
+impl Fingerprint {
+    /// Fingerprint `bytes`. A missing file has the fingerprint of no bytes.
+    pub fn of(bytes: &[u8]) -> Self {
+        Self(fnv1a(bytes))
+    }
+}
+
+/// Deterministic 64-bit FNV-1a hash.
+pub(crate) fn fnv1a(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
     for &b in bytes {
         hash ^= u64::from(b);
@@ -450,6 +463,7 @@ pub fn diff_text(path: impl Into<String>, old: &str, new: &str, context: usize) 
             deletions: 0,
             binary: false,
             worktree_fingerprint: None,
+            context,
         };
     }
 
@@ -489,6 +503,7 @@ pub fn diff_text(path: impl Into<String>, old: &str, new: &str, context: usize) 
         deletions,
         binary: false,
         worktree_fingerprint: None,
+        context,
     }
 }
 
