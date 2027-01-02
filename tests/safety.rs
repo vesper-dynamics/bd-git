@@ -549,7 +549,10 @@ fn a_pull_stops_after_the_fetch_if_files_changed_meanwhile() {
     );
     configure(&other);
     write_commit(&other, "file.txt", "remote\n", "Remote");
-    git(&other, &["push", "-q"]);
+    git(
+        &origin,
+        &["fetch", "-q", other.to_str().unwrap(), "main:main"],
+    );
     let before = git(&root, &["rev-parse", "HEAD"]);
     let review = prepare(&root, Operation::Pull(PullMode::Merge)).unwrap();
     // Git's own progress output arrives while the fetch is still running.
@@ -570,13 +573,19 @@ fn a_pull_stops_after_the_fetch_if_files_changed_meanwhile() {
     execute(&root, Operation::Pull(PullMode::FastForward)).unwrap();
     assert_eq!(read(&root, "file.txt"), "remote\n");
     write_commit(&other, "remote.txt", "x\n", "More");
-    git(&other, &["push", "-q"]);
+    git(
+        &origin,
+        &["fetch", "-q", other.to_str().unwrap(), "main:main"],
+    );
     write_commit(&root, "local.txt", "x\n", "Local");
     failed(execute(&root, Operation::Pull(PullMode::FastForward)));
     execute(&root, Operation::Pull(PullMode::Rebase)).unwrap();
     assert_eq!(catalog(&root).unwrap().divergence, Some((1, 0)));
     write_commit(&other, "file.txt", "again\n", "Again");
-    git(&other, &["push", "-q"]);
+    git(
+        &origin,
+        &["fetch", "-q", other.to_str().unwrap(), "main:main"],
+    );
     write_commit(&root, "file.txt", "mine\n", "Mine");
     stopped(execute(&root, Operation::Pull(PullMode::Merge)));
     assert_eq!(

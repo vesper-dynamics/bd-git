@@ -44,7 +44,7 @@ pub fn setup(root: &Path) {
     write_commit(root, "file.txt", "base\n", "Base");
 }
 
-/// A repository and a bare remote that it already published to.
+/// A repository and a bare remote seeded by fetching the same branch.
 pub fn with_remote(temp: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
     let (origin, root) = (temp.join("origin.git"), temp.join("work"));
     fs::create_dir(&origin).unwrap();
@@ -55,7 +55,12 @@ pub fn with_remote(temp: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
         &root,
         &["remote", "add", "origin", origin.to_str().unwrap()],
     );
-    execute(&root, Operation::Push("origin".into())).unwrap();
+    git(
+        &origin,
+        &["fetch", "-q", root.to_str().unwrap(), "main:main"],
+    );
+    git(&root, &["fetch", "-q", "origin"]);
+    git(&root, &["branch", "-u", "origin/main"]);
     (origin, root)
 }
 
