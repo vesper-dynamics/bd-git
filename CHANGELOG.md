@@ -9,6 +9,7 @@ Everyday Git operations for both clients, exact paths, and protection for work t
 - Keep removed work under `refs/bd-git/recovery/`, with operations to restore or delete it.
 - Refuse to overwrite untracked and ignored files. Untracked files no longer block a merge, rebase or pull.
 - Keep Ctrl+C and Ctrl+Z from interrupting a step that changes files in a shared terminal.
+- Set `ASKPASS` for the program that answers sign-in questions.
 - Add `Conflict::comparisons` and `DiffLine::ending`.
 - Show mode changes, links, renames and conflicts, and list every file of a large commit.
 

@@ -20,7 +20,8 @@ fn state(root: &Path) -> (Snapshot, Catalog) {
 fn answer(form: &mut Form, label: &str, value: &str) {
     let field: &mut Field = form.fields.iter_mut().find(|f| f.label == label).unwrap();
     match &mut field.input {
-        Input::Line(text) | Input::Text(text) | Input::Path(text) => *text = value.into(),
+        Input::Line(text) | Input::Text(text) => *text = value.into(),
+        Input::Path(path) => *path = value.into(),
         Input::Toggle(on) => *on = value == "yes",
         Input::Choice { options, selected } => {
             *selected = options.iter().position(|o| o == value).unwrap();
@@ -211,7 +212,11 @@ fn a_prompt_program_answers_and_nobody_waits_without_one() {
     failed(review.execute(&mut Execution::new(Prompts::Never)));
     assert!(!received.try_iter().any(|signed_in| signed_in));
     let program = root.join("answer");
-    fs::write(&program, "#!/bin/sh\necho \"$1\" >> asked\necho stand-in\n").unwrap();
+    fs::write(
+        &program,
+        "#!/bin/sh\necho \"$BD_GIT_ASKPASS $1\" >> asked\necho stand-in\n",
+    )
+    .unwrap();
     fs::set_permissions(
         &program,
         std::os::unix::fs::PermissionsExt::from_mode(0o755),
@@ -222,7 +227,7 @@ fn a_prompt_program_answers_and_nobody_waits_without_one() {
     assert!(received.try_iter().any(|signed_in| signed_in));
     let asked = fs::read_to_string(root.join("asked")).unwrap();
     assert!(
-        asked.contains("Username for") && asked.contains("Password for"),
+        asked.contains("1 Username for") && asked.contains("1 Password for"),
         "{asked}"
     );
 }

@@ -26,12 +26,17 @@ const POLL: Duration = Duration::from_millis(20);
 /// Git removes its locks and partial files on a polite stop. Give it time.
 const GRACE: Duration = Duration::from_secs(5);
 
+/// Set in the environment of a [`Prompts::Askpass`] program, so that a client
+/// can name itself and tell a question from an ordinary start.
+pub const ASKPASS: &str = "BD_GIT_ASKPASS";
+
 /// How Git may ask for a password or passphrase.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Prompts {
     /// Use the controlling terminal. The caller has released it.
     Terminal,
-    /// Run this program with the question as its argument and read the answer.
+    /// Run this program with the question as its argument and read the answer
+    /// from its output. Failure means there is none. [`ASKPASS`] is set for it.
     Askpass(PathBuf),
     /// Fail instead of asking.
     Never,
@@ -268,6 +273,9 @@ fn feed(child: &mut Child, input: &[u8]) -> std::thread::JoinHandle<()> {
 
 /// Never wait on a terminal nobody is watching.
 fn unattended(command: &mut Command, askpass: Option<&Path>) {
+    if askpass.is_some() {
+        command.env(ASKPASS, "1");
+    }
     let program = askpass.unwrap_or(Path::new("/bin/false"));
     command
         .env("GIT_TERMINAL_PROMPT", "0")

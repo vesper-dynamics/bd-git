@@ -9,8 +9,9 @@ pub enum Input {
     Line(String),
     /// Several lines.
     Text(String),
-    /// A file or folder. `~/` and paths relative to the repository work.
-    Path(String),
+    /// A file or folder, used exactly as given. `~/` and paths relative to
+    /// the repository work.
+    Path(PathBuf),
     /// Yes or no.
     Toggle(bool),
     /// One of several names.
@@ -113,7 +114,7 @@ impl Form {
 
     pub(super) fn new(purpose: Purpose, root: &Path, catalog: &Catalog) -> Self {
         let text = |value: &str| Input::Text(value.to_owned());
-        let path = |value: &str| Input::Path(value.to_owned());
+        let path = |value: &str| Input::Path(value.into());
         let (title, fields) = match &purpose {
             Purpose::Init => (
                 "Create repository".into(),
@@ -237,7 +238,7 @@ impl Form {
 
     fn text(&self, index: usize) -> &str {
         match self.fields.get(index).map(|f| &f.input) {
-            Some(Input::Line(value) | Input::Path(value)) => value.trim(),
+            Some(Input::Line(value)) => value.trim(),
             Some(Input::Text(value)) => value,
             Some(Input::Choice { options, selected }) => options
                 .get(*selected)
@@ -263,11 +264,12 @@ impl Form {
 
     /// Absolute path without `.` and `..`.
     fn path(&self, index: usize) -> Result<PathBuf, Error> {
-        let text = self.text(index);
-        if text.is_empty() {
-            return Err(Error::refused("Choose a file or folder."));
+        match self.fields.get(index).map(|f| &f.input) {
+            Some(Input::Path(path)) if !path.as_os_str().is_empty() => {
+                Ok(resolve(&self.base, path))
+            }
+            _ => Err(Error::refused("Choose a file or folder.")),
         }
-        Ok(resolve(&self.base, text))
     }
 
     /// Turn the answers into a request. [`Error::Refused`] says what is
@@ -292,13 +294,13 @@ impl Form {
                 // A local path may be relative too; a URL never is.
                 let local = text.starts_with(['.', '~']) && !text.contains("://");
                 let url = if local {
-                    RemoteUrl::new(resolve(&self.base, text))?
+                    RemoteUrl::new(resolve(&self.base, Path::new(text)))?
                 } else {
                     RemoteUrl::new(text)?
                 };
-                let directory = match self.optional(1) {
-                    Some(_) => self.path(1)?,
-                    None => {
+                let directory = match self.path(1) {
+                    Ok(directory) => directory,
+                    Err(_) => {
                         let name = url.folder_name();
                         self.base
                             .join(name.ok_or_else(|| Error::refused("Choose a folder."))?)
@@ -377,13 +379,10 @@ impl Form {
     }
 }
 
-fn resolve(base: &Path, text: &str) -> PathBuf {
-    let home = text
-        .strip_prefix('~')
-        .filter(|rest| rest.is_empty() || rest.starts_with('/'));
-    let joined = match (home, std::env::var_os("HOME")) {
-        (Some(rest), Some(home)) => Path::new(&home).join(rest.trim_start_matches('/')),
-        _ => base.join(text),
+fn resolve(base: &Path, given: &Path) -> PathBuf {
+    let joined = match (given.strip_prefix("~"), std::env::var_os("HOME")) {
+        (Ok(rest), Some(home)) => Path::new(&home).join(rest),
+        _ => base.join(given),
     };
     let mut path = PathBuf::new();
     for part in joined.components() {

@@ -58,7 +58,7 @@ pub use {
     index::{stage, stage_all, unstage, unstage_all},
     patch::{PatchSource, diff_commit, diff_file, diff_stash, export, stage_hunk, unstage_hunk},
     path::RepoPath,
-    process::{Execution, Prompts},
+    process::{ASKPASS, Execution, Prompts},
     refs::Branch,
     repository::{discover, editable_file, untracked_file},
     setup::{CloneOptions, RemoteUrl, clone, init},
