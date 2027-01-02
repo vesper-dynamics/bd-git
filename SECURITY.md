@@ -1,17 +1,12 @@
 # Trust boundary
 
-Use explicitly trusted repositories. Local configuration, attributes, worktree links and filters can affect reads. Isolated gix settings do not provide a sandbox. Keep credentials and external remotes out of fixtures.
+Use only repositories you trust. Their configuration, hooks, attributes, filters and credential helpers run with your rights, as they do in Git. A repository that belongs to another user is refused.
+
+- Callers choose typed operations, never a command line. Names that could be read as options are refused, paths are passed literally, and addresses that run a helper program are refused.
+- Passwords inside a remote address are hidden in reviews, debug output and error messages. They remain in Git's configuration if you put them there.
+- bd-git never stores an answer to a password question. `Prompts` passes the question to the terminal or to a program of the client.
+- Git's output, commit text and file names are untrusted. Clients must remove control characters; `RepoPath`, `DiffSpan::display` and action labels already do.
+- A review is checked again just before it runs. This guards against accidents, not against another process that acts at the same moment.
+- Kept copies stay in the repository until deleted, including secrets that were discarded.
 
 Report failures privately with the revision, impact and a minimal synthetic reproduction. Exclude private paths, content, secrets and personal logs.
-
-Reviewed workflow effects accept typed operations, never an arbitrary shell
-command. Review construction is local-only; the executing client must obtain
-deliberate confirmation. The review is checked again immediately before
-execution; it is not a transaction against concurrent external processes.
-Remote operations require configured names; normal pushes are non-force and
-the distinct history rewrite binds an explicit force-with-lease to the
-cached upstream commit. Remote URLs are not retained in review text. Git's
-normal terminal output/authentication, hooks, filters and trusted local
-configuration still apply. Unconditional force/reset and remote deletion
-are not supplied. Clean gates refuse unrelated edits for integration/apply;
-stash save moves tracked changes only.

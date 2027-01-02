@@ -2,37 +2,53 @@
 
 <img align="right" src="assets/repo-mark.svg" alt="Branching version history" width="96" height="96">
 
-Inspect an explicit, trusted Git worktree from a Rust application. Development version 0.6.1.
+Git for Baby Dragon applications. It owns every Git command; [Spool](https://github.com/vesper-dynamics/spool) in the terminal and [bd-vcs](https://github.com/vesper-dynamics/bd-vcs) on the desktop draw what it returns. Development version 0.7.0.
 
 Part of the [Baby Dragon](https://github.com/vesper-dynamics/baby-dragon) Rust project family.
 
-`bd_git::inspect(root, commit_limit)` returns one `Snapshot` with the status, changed files, local branches and up to `commit_limit` recent commits. Its `status` holds the branch display name, full HEAD object ID and two counts at the time of inspection. An unborn branch has no object ID. Detached HEAD has no branch name. The same path may contribute to both counts.
+## Reading
 
-| Field | Comparison |
+| Function | Result |
 | --- | --- |
-| staged | HEAD to index |
-| worktree | Index to disk, including untracked files |
+| `discover(path)` | The worktree that contains a file or folder |
+| `inspect(root, limit)` | Changed files, branches and the latest commits |
+| `workflow::catalog(root)` | Remotes, stashes, tags, worktrees, conflicts, kept work and the operation in progress |
+| `history(root, &options)` | Commits of any reference or file, page by page |
+| `diff_file`, `diff_commit`, `diff_stash` | Token-level changes with Git's exact bytes behind each hunk |
+| `conflict(root, &path)` | Both sides, their base and the file on disk |
 
-`diff_file(root, path, comparison, context)` reads one file's changes for either `Comparison::Staged` or `Comparison::Worktree`. The returned `FileDiff` carries its context and a worktree `Fingerprint`, so `stage_hunk` and `unstage_hunk` can recheck it and return `Error::Stale` if the file changed.
+Reads never fetch and never write, not even Git's index. A failed read is an error, never a partial result. Paths are `RepoPath`: the exact bytes Git uses, shown with escapes when a name contains controls or is not UTF-8.
 
-`report::status` and `report::diff` return the text that Git itself prints, for a reader that expects it. They accept any directory inside a worktree, apply the person's Git configuration, and stop the process on a timeout or cancellation. They are all that remains without the default `repository` feature, which brings in gix.
+## Changing
 
-Pass the worktree root to the typed reads. An invalid path, bare repository or failed comparison returns an error. The branch label is lossy display text. Keep identity and action targets separate. Reads are synchronous and can race with external changes. Refresh before any decision about repository state.
+`stage`, `unstage` and their hunk and all-files forms act at once. Everything else is an `Operation` with a review:
 
-[gitoxide](https://docs.rs/gix/0.91.0/gix/) supplies the implementation via gix 0.91 with status and both object hash features. Its manifest offers MIT or Apache-2.0. The adapter opens with isolated settings and requests untracked files explicitly. See [trusted inputs](SECURITY.md).
+```rust
+use bd_git::{Execution, Prompts, workflow::{Operation, PullMode, prepare}};
+let review = prepare("/trusted/project".as_ref(), Operation::Pull(PullMode::Rebase))?;
+println!("{}\n{}", review.title(), review.details());
+// After the person agrees:
+review.execute(&mut Execution::new(Prompts::Terminal))?;
+```
 
-Run `./scripts/check` with Rust 1.100.1 and Git on Linux. The [worktree fixture](tests/worktree.rs) uses a disposable home. See [review design](docs/review.md) for the intended GUI and terminal contracts.
+`execute` prepares the operation again and returns `Error::Stale` if anything differs. `Execution` passes Git's output on, decides how Git may ask for a password, and can stop steps that talk to a remote or make a commit. Steps that change files always finish.
 
-## Reviewed Git actions
+`init` and `clone` make repositories. `export` returns a patch and `Operation::ApplyPatch` applies one.
 
-`workflow::catalog(root)` reads local tracking, remote names, cached
-divergence, stashes, tags and unresolved integration state. No network
-operation occurs until a client explicitly reviews and executes a typed
-`workflow::Operation` via `workflow::prepare`. Remote sync, branch
-integration, stash changes, amend/cherry-pick/revert, local tags and conflict
-recovery use Git's normal executable with literal arguments. The review
-rechecks resolved refs and the relevant repository snapshot immediately
-before execution; an exact-lease history rewrite is separate from push.
-The client releases its terminal lease before executing Git, so normal
-authentication and progress remain available. See [security](SECURITY.md)
-and [real disposable workflow tests](tests/workflow.rs).
+`actions::actions` lists what a person can do with a file, branch, commit or any other target, with labels and forms. Clients show this list, so they offer the same things.
+
+## Keeping work
+
+- Before an operation removes edits, a staged version, a conflict resolution, a stash or unmerged commits, it keeps a copy under `refs/bd-git/recovery/`. If that fails, nothing is removed. `Catalog::recoveries` lists the copies, and `Operation::Restore` and `Operation::Forget` bring them back or delete them.
+- An operation that would replace an untracked or ignored file is refused. Git alone overwrites ignored files silently.
+- There is no hard reset and no unconditional force push.
+
+The copies stay until someone deletes them. `git log --all` shows them and `git push --mirror` sends them.
+
+## Limits
+
+Reordering commits in a rebase, submodule management, LFS and setting up signing are left to Git. Repositories with reftable storage are refused with an explanation. A patch over 8 MiB is reported as too long to show.
+
+Without the default `repository` feature only `report` remains, which returns the text Git prints for status and diff, and gix is not a dependency.
+
+Run `./scripts/check` with Rust 1.100.1 and Git on Linux. See [trust boundary](SECURITY.md) and [review design](docs/review.md).

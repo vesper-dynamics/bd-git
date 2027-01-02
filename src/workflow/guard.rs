@@ -1,58 +1,132 @@
-//! Preflight rules and bounded exact-state comparison for reviewed effects.
-use super::{Catalog, Stash, git::read};
-use crate::{Error, validate_ref_label};
-use std::path::Path;
-pub(super) fn checked_name(s: &str) -> Result<(), Error> {
-    validate_ref_label(s)?;
-    if s.contains([':', '^', '~', '\\', '?', '*', '[', '@']) {
-        return Err(Error::Invalid);
-    }
-    Ok(())
+//! Preflight rules and the exact-state comparison behind every review.
+use super::{Catalog, Stash};
+use crate::{
+    Error, RepoPath,
+    diff::Fnv,
+    process::{READ_LIMIT, fields, fingerprint, lines, read},
+    status::overwritten,
+};
+use std::{collections::BTreeSet, path::Path};
+
+pub(super) fn hash(bytes: &[u8]) -> u64 {
+    let mut hash = Fnv::default();
+    hash.add(bytes);
+    hash.finish()
 }
-pub(super) fn checked_remote(c: &Catalog, name: &str) -> Result<(), Error> {
-    checked_name(name)?;
-    if !c.remotes.iter().any(|r| r == name) {
-        return Err(Error::Invalid);
+
+pub(super) fn known_remote(c: &Catalog, name: &str) -> Result<(), Error> {
+    if c.remotes.iter().any(|r| r == name) {
+        Ok(())
+    } else {
+        Err(Error::refused(format!("There is no remote named {name}.")))
     }
-    Ok(())
 }
-pub(super) fn clean(c: &Catalog) -> Result<(), Error> {
-    if !c.clean || c.integration.is_some() || !c.conflicts.is_empty() {
-        return Err(Error::Invalid);
-    }
-    Ok(())
-}
+
 pub(super) fn idle(c: &Catalog) -> Result<(), Error> {
-    if c.integration.is_some() || !c.conflicts.is_empty() {
-        return Err(Error::Invalid);
+    if let Some(integration) = c.integration {
+        return Err(Error::refused(format!(
+            "Finish or abort the current {} first.",
+            integration.name()
+        )));
+    }
+    if !c.conflicts.is_empty() {
+        return Err(Error::refused("Resolve the conflicts first."));
     }
     Ok(())
 }
-pub(super) fn require_branch(c: &Catalog) -> Result<&str, Error> {
-    c.branch.as_deref().ok_or(Error::Invalid)
+
+/// Tracked files must be clean, so that an abort cannot touch other work.
+/// Untracked files may stay; see [`protect`].
+pub(super) fn clean(c: &Catalog) -> Result<(), Error> {
+    idle(c)?;
+    if c.tracked_clean {
+        Ok(())
+    } else {
+        Err(Error::refused("Commit or stash your changes first."))
+    }
 }
-pub(super) fn check_stash(c: &Catalog, s: &Stash) -> Result<(), Error> {
+
+pub(super) fn branch(c: &Catalog) -> Result<&str, Error> {
+    c.branch
+        .as_deref()
+        .ok_or_else(|| Error::refused("No branch is checked out."))
+}
+
+pub(super) fn head(c: &Catalog) -> Result<&str, Error> {
+    c.head
+        .as_deref()
+        .ok_or_else(|| Error::refused("There are no commits yet."))
+}
+
+pub(super) fn known_stash(c: &Catalog, s: &Stash) -> Result<(), Error> {
     if c.stashes
         .iter()
-        .any(|current| current.id == s.id && current.selector == s.selector)
+        .any(|now| now.id == s.id && now.selector == s.selector)
     {
         Ok(())
     } else {
         Err(Error::Stale)
     }
 }
-pub(super) fn guard_bytes(bytes: &[u8]) -> u64 {
-    crate::diff::fnv1a(bytes)
+
+/// Files that `args` lists as new, which must not replace untracked work.
+pub(super) fn protect(root: &Path, listings: &[&[&str]]) -> Result<(), Error> {
+    let mut incoming = BTreeSet::new();
+    for args in listings {
+        for field in fields(&read(root, args)?) {
+            // A log separates commits with a newline before the next name.
+            let name = field.strip_prefix(b"\n").unwrap_or(field);
+            if !name.is_empty() {
+                incoming.insert(RepoPath::new(name)?);
+            }
+        }
+    }
+    refuse_lost(root, &incoming)
 }
+
+/// Refuse if writing these tracked paths would replace something untracked.
+pub(super) fn refuse_lost(root: &Path, incoming: &BTreeSet<RepoPath>) -> Result<(), Error> {
+    let lost = overwritten(root, incoming)?;
+    let Some(first) = lost.first() else {
+        return Ok(());
+    };
+    let more = match lost.len() - 1 {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    Err(Error::refused(format!(
+        "This would overwrite {first}{more}, which Git does not track. Move or rename it first."
+    )))
+}
+
+/// Protect files when going from HEAD to `target`.
+pub(super) fn protect_from(root: &Path, target: &str) -> Result<(), Error> {
+    protect(root, &[&added("HEAD", target)])
+}
+
+/// Arguments that list what `to` adds compared with `from`, by exact IDs.
+pub(super) fn added<'a>(from: &'a str, to: &'a str) -> [&'a str; 8] {
+    [
+        "diff-tree",
+        "-r",
+        "-z",
+        "--name-only",
+        "--no-renames",
+        "--diff-filter=AT",
+        from,
+        to,
+    ]
+}
+
 pub(super) fn remote_guard(root: &Path, remote: &str) -> Result<Vec<u64>, Error> {
-    // Do not retain URLs in Review or expose them through UI/debug.
+    // URLs are only hashed, so a review never carries a password.
     Ok(vec![
-        guard_bytes(&read(root, &["remote", "get-url", "--all", remote])?),
-        guard_bytes(&read(
+        hash(&read(root, &["remote", "get-url", "--all", remote])?),
+        hash(&read(
             root,
             &["remote", "get-url", "--push", "--all", remote],
         )?),
-        guard_bytes(
+        hash(
             &read(
                 root,
                 &["config", "--get-all", &format!("remote.{remote}.fetch")],
@@ -61,25 +135,65 @@ pub(super) fn remote_guard(root: &Path, remote: &str) -> Result<Vec<u64>, Error>
         ),
     ])
 }
-pub(super) fn state_guard(root: &Path, c: &Catalog) -> Result<Vec<u64>, Error> {
-    // Status alone is not enough: same-status edits and index modifications
-    // must invalidate a reviewed stash, merge, conflict replacement or abort.
-    let mut out = vec![guard_bytes(
-        format!("{:?}", (c.branch.as_ref(), c.head.as_ref(), c.integration)).as_bytes(),
+
+/// Everything an operation could depend on. Status alone is not enough: an
+/// edit that keeps the same status must invalidate a review as well.
+pub(super) fn state_guard(root: &Path, git_dir: &Path, c: &Catalog) -> Result<Vec<u64>, Error> {
+    let mut out = vec![hash(
+        format!("{:?}", (&c.branch, &c.head, c.integration)).as_bytes(),
     )];
+    let plain = [
+        "--no-ext-diff",
+        "--no-textconv",
+        "--full-index",
+        "--no-color",
+    ];
     for args in [
         &["status", "--porcelain=v1", "-z", "--untracked-files=all"][..],
         &["ls-files", "--stage", "-z"][..],
-        &["diff", "--no-ext-diff", "--no-textconv", "--binary"][..],
-        &[
-            "diff",
-            "--cached",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--binary",
-        ][..],
+        &[&["diff"][..], &plain].concat(),
+        &[&["diff", "--cached"][..], &plain].concat(),
     ] {
-        out.push(guard_bytes(&read(root, args)?));
+        out.push(fingerprint(root, args)?);
+    }
+    for path in &c.conflicts {
+        // A combined diff leaves out parts that equal one side.
+        out.push(std::fs::read(root.join(path)).map_or(0, |bytes| hash(&bytes)));
+    }
+    if c.integration.is_none() {
+        return Ok(out);
+    }
+    for marker in [
+        "MERGE_HEAD",
+        "MERGE_MSG",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "ORIG_HEAD",
+        "rebase-merge/head-name",
+        "rebase-merge/onto",
+        "rebase-merge/orig-head",
+        "rebase-merge/stopped-sha",
+        "rebase-merge/msgnum",
+        "rebase-apply/next",
+    ] {
+        let path = git_dir.join(marker);
+        out.push(match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_file() && meta.len() <= READ_LIMIT as u64 => {
+                hash(&std::fs::read(path).map_err(|_| Error::Status)?)
+            }
+            Ok(_) => return Err(Error::Status),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(_) => return Err(Error::Status),
+        });
     }
     Ok(out)
+}
+
+/// How many commits `range` contains.
+pub(super) fn count(root: &Path, range: &str) -> Result<u64, Error> {
+    let count = lines(root, &["rev-list", "--count", "--end-of-options", range])?;
+    count
+        .first()
+        .and_then(|n| n.parse().ok())
+        .ok_or(Error::Status)
 }

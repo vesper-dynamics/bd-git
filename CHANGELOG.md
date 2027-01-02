@@ -1,5 +1,25 @@
 # Changes
 
+## 0.7.0 · Unreleased
+
+Everyday Git operations for both clients, exact paths, and protection for work that an operation removes.
+
+- Add `discover`, `init`, `clone`, `history`, `conflict`, `diff_stash`, `export`, `stage_all`, `unstage_all`, `untracked_file` and `actions`.
+- Add operations for commit, amend with a message, undo, discard, patches, pull by merge or rebase, branches, upstreams, stashes with untracked files, annotated and remote tags, remotes, worktrees and marking conflicts resolved.
+- Keep removed work under `refs/bd-git/recovery/`, with operations to restore or delete it.
+- Refuse to overwrite untracked and ignored files. Untracked files no longer block a merge, rebase or pull.
+- Show mode changes, links, renames and conflicts, and list every file of a large commit.
+
+Fixed: switching to a missing branch could replace a file of that name. Hunks with CRLF, without a final newline, in other encodings or of deleted files were staged wrongly or not at all. A hunk could be staged after the staged version changed. Global ignore rules were not applied.
+
+| 0.6.1 | 0.7.0 |
+| --- | --- |
+| `path: &str` and `String` | `RepoPath` |
+| `Error::Command` | `Error::Command(message)`, `Error::Refused(reason)`, `Error::Stopped(message)` |
+| `review.execute()` | `review.execute(&mut Execution)` |
+| `Operation::Pull`, `Amend`, `StashSave`, `Fetch(remote)`, `DeleteBranch(name)` | The same names with options |
+| Git's output on the process's own streams | `Execution::with_output` |
+
 ## 0.6.1 · Unreleased
 
 Add `report::status` and `report::diff`, which return Git's own text for a directory with byte, time and cancellation limits. bd-agent uses them for its read-only tools.

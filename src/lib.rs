@@ -1,32 +1,69 @@
-//! Local Git inspection, in-place inline diffs, and explicit repository actions
-//! for Baby Dragon terminal (`spool`) and desktop (`bd-vcs`) applications.
+//! Git for Baby Dragon applications: inspection, token-level diffs and
+//! reviewed operations, shared by the terminal (`spool`) and desktop
+//! (`bd-vcs`) clients.
+//!
+//! - Read with [`inspect`], [`workflow::catalog`], [`history`], [`diff_file`],
+//!   [`diff_commit`] and [`conflict`]. Reads never write.
+//! - Stage with [`stage`], [`unstage`] and their hunk and all-files forms.
+//! - Everything else is a [`workflow::Operation`]: prepare it, show its
+//!   review, then execute it. Changed input is refused.
+//! - [`actions`] lists what a person can do with a selection, so that every
+//!   client offers the same things.
+//! - Start with [`discover`], [`init`] or [`clone`](fn@clone).
 //!
 //! The default `repository` feature holds everything except [`report`], which
 //! needs only the Git program. A reader of Git's text can leave gix out.
 #![deny(missing_docs)]
 
-#[cfg(feature = "repository")]
-mod diff;
-#[cfg(feature = "repository")]
-mod read;
 pub mod report;
+
 #[cfg(feature = "repository")]
-mod repository;
+pub mod actions;
 #[cfg(feature = "repository")]
 pub mod workflow;
 
 #[cfg(feature = "repository")]
-pub use diff::{
-    DiffHunk, DiffLine, DiffSpan, FileDiff, Fingerprint, LineKind, SpanKind, diff_text,
-};
+mod conflict;
 #[cfg(feature = "repository")]
-pub use repository::{
-    BranchInfo, ChangeKind, CommitSummary, Error, FileEntry, Snapshot, Status, commit,
-    create_branch, diff_commit, diff_file, discard, editable_file, inspect, stage, stage_all,
-    stage_hunk, switch_branch, unstage, unstage_all, unstage_hunk,
-};
+mod diff;
 #[cfg(feature = "repository")]
-use repository::{MAX_DIFF_BYTES, open_trusted, validate_ref_label, validate_rel_path};
+mod error;
+#[cfg(feature = "repository")]
+mod history;
+#[cfg(feature = "repository")]
+mod index;
+#[cfg(feature = "repository")]
+mod patch;
+#[cfg(feature = "repository")]
+mod path;
+#[cfg(feature = "repository")]
+mod process;
+#[cfg(feature = "repository")]
+mod recovery;
+#[cfg(feature = "repository")]
+mod refs;
+#[cfg(feature = "repository")]
+mod repository;
+#[cfg(feature = "repository")]
+mod setup;
+#[cfg(feature = "repository")]
+mod status;
+
+#[cfg(feature = "repository")]
+pub use {
+    conflict::{Conflict, conflict},
+    diff::{DiffHunk, DiffLine, DiffSpan, FileDiff, Fingerprint, LineKind, SpanKind, diff_text},
+    error::Error,
+    history::{CommitSummary, HistoryOptions, history},
+    index::{stage, stage_all, unstage, unstage_all},
+    patch::{PatchSource, diff_commit, diff_file, diff_stash, export, stage_hunk, unstage_hunk},
+    path::RepoPath,
+    process::{Execution, Prompts},
+    refs::Branch,
+    repository::{discover, editable_file, untracked_file},
+    setup::{CloneOptions, RemoteUrl, clone, init},
+    status::{ChangeKind, FileEntry, Snapshot, Status, inspect},
+};
 
 /// Which two sides of a worktree a file comparison reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

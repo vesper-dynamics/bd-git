@@ -3,7 +3,7 @@ members = []
 resolver = "3"
 
 [workspace.package]
-version = "0.6.1"
+version = "0.7.0"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -14,6 +14,7 @@ unused_must_use = "deny"
 
 [workspace.dependencies]
 gix = { version = "0.91", default-features = false, features = ["sha1", "sha256", "status"] }
+rustix = { version = "1.1", features = ["process"] }
 tempfile = "3"
 
 [package]
@@ -27,10 +28,11 @@ description = "Local Git inspection for Baby Dragon applications"
 [features]
 default = ["repository"]
 # Typed reads and reviewed actions. Without it only `report` remains.
-repository = ["dep:gix"]
+repository = ["dep:gix", "dep:rustix"]
 
 [dependencies]
 gix = { workspace = true, optional = true }
+rustix = { workspace = true, optional = true }
 
 [lints]
 workspace = true
@@ -48,3 +50,15 @@ required-features = ["repository"]
 
 [profile.dev]
 debug = 0
+
+[[test]]
+name = "actions"
+required-features = ["repository"]
+
+[[test]]
+name = "safety"
+required-features = ["repository"]
+
+[[test]]
+name = "setup"
+required-features = ["repository"]

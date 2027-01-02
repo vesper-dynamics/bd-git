@@ -5,6 +5,8 @@
 //! code/word tokens in place (similar to GitComet / difftastic). Callers can
 //! also expand [`LineKind::Modified`] rows into classic unified `-`/`+` pairs
 //! via [`DiffHunk::to_unified_lines`].
+use crate::{ChangeKind, Comparison, RepoPath};
+use std::borrow::Cow;
 
 /// Semantic role of one inline span inside a [`DiffLine`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,8 +24,27 @@ pub enum SpanKind {
 pub struct DiffSpan {
     /// Change classification for styling.
     pub kind: SpanKind,
-    /// Exact UTF-8 slice for this span.
+    /// Text of this span. Bytes that are not UTF-8 are replaced; the exact
+    /// bytes stay with the hunk for staging.
     pub text: String,
+}
+
+impl DiffSpan {
+    /// Text that is safe to draw. Changed carriage returns become visible, and
+    /// those shared by both sides, as in any CRLF file, are left out.
+    pub fn display(&self) -> Cow<'_, str> {
+        if !self.text.chars().any(|c| c.is_control() && c != '\t') {
+            return Cow::Borrowed(&self.text);
+        }
+        let shown = |c: char| match c {
+            '\r' if self.kind == SpanKind::Unchanged => None,
+            '\r' => Some('␍'),
+            '\t' => Some(c),
+            c if c.is_control() => Some('�'),
+            c => Some(c),
+        };
+        Cow::Owned(self.text.chars().filter_map(shown).collect())
+    }
 }
 
 /// Row classification in a [`DiffHunk`].
@@ -50,6 +71,10 @@ pub struct DiffLine {
     pub kind: LineKind,
     /// Ordered inline spans making up this line.
     pub spans: Vec<DiffSpan>,
+    /// The old side is the last line of its file and has no final newline.
+    pub old_unterminated: bool,
+    /// The new side is the last line of its file and has no final newline.
+    pub new_unterminated: bool,
 }
 
 /// One contiguous change region with surrounding context lines.
@@ -65,6 +90,8 @@ pub struct DiffHunk {
     pub new_count: usize,
     /// Ordered diff rows (using in-place [`LineKind::Modified`] for paired edits).
     pub lines: Vec<DiffLine>,
+    /// Git's own bytes for this hunk, from its `@@` line on.
+    pub(crate) patch: Vec<u8>,
 }
 
 impl DiffHunk {
@@ -94,40 +121,19 @@ impl DiffHunk {
                 new_line: None,
                 kind: LineKind::Removed,
                 spans: old_spans,
+                old_unterminated: line.old_unterminated,
+                new_unterminated: false,
             });
             out.push(DiffLine {
                 old_line: None,
                 new_line: line.new_line,
                 kind: LineKind::Added,
                 spans: new_spans,
+                old_unterminated: false,
+                new_unterminated: line.new_unterminated,
             });
         }
         out
-    }
-
-    /// Format this single hunk as a unified patch suitable for `git apply --cached`.
-    pub fn to_patch(&self, path: &str) -> String {
-        let unified = self.to_unified_lines();
-        let old_count = unified.iter().filter(|l| l.old_line.is_some()).count();
-        let new_count = unified.iter().filter(|l| l.new_line.is_some()).count();
-        let old_start = if old_count == 0 { 0 } else { self.old_start };
-        let new_start = if new_count == 0 { 0 } else { self.new_start };
-        let mut patch = format!(
-            "--- a/{path}\n+++ b/{path}\n@@ -{old_start},{old_count} +{new_start},{new_count} @@\n"
-        );
-        for line in unified {
-            let prefix = match line.kind {
-                LineKind::Context | LineKind::Modified => ' ',
-                LineKind::Added => '+',
-                LineKind::Removed => '-',
-            };
-            patch.push(prefix);
-            for span in &line.spans {
-                patch.push_str(&span.text);
-            }
-            patch.push('\n');
-        }
-        patch
     }
 }
 
@@ -135,20 +141,68 @@ impl DiffHunk {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileDiff {
     /// Repository-relative path.
-    pub path: String,
+    pub path: RepoPath,
+    /// Where a renamed or copied file came from.
+    pub original: Option<RepoPath>,
+    /// What happened to the file, or None for two unrelated texts.
+    pub change: Option<ChangeKind>,
     /// Ordered change hunks with surrounding context.
     pub hunks: Vec<DiffHunk>,
     /// Total added or modified new lines.
     pub additions: usize,
     /// Total removed or modified old lines.
     pub deletions: usize,
-    /// True when either side contained NUL bytes or non-UTF-8 binary data.
+    /// True when Git treats either side as binary data.
     pub binary: bool,
-    /// Fingerprint of the working-tree bytes when this unstaged diff was
-    /// computed, used by `stage_hunk` to reject stale disk edits.
-    pub worktree_fingerprint: Option<Fingerprint>,
+    /// True when the change is too long to show.
+    pub oversized: bool,
+    /// Old and new file modes, such as `100644` and `100755`, if they differ.
+    pub modes: Option<(String, String)>,
+    /// The worktree comparison this came from. Only these can be staged,
+    /// unstaged or discarded from a review.
+    pub comparison: Option<Comparison>,
     /// Context lines requested when this diff was computed.
     pub context: usize,
+    /// Identifies both compared contents, including binary ones.
+    pub(crate) fingerprint: Fingerprint,
+}
+
+impl FileDiff {
+    /// Whether single hunks can be staged, unstaged or discarded. Otherwise
+    /// only the whole file can.
+    pub fn has_separate_hunks(&self) -> bool {
+        self.comparison.is_some()
+            && !self.binary
+            && !self.oversized
+            && !self.hunks.is_empty()
+            && self.change != Some(ChangeKind::TypeChanged)
+    }
+
+    /// A short explanation when there are no lines to show.
+    pub fn note(&self) -> Option<String> {
+        if self.oversized {
+            return Some("This change is too long to show.".into());
+        }
+        if self.binary {
+            return Some("Binary file changed.".into());
+        }
+        let modes = self
+            .modes
+            .as_ref()
+            .map(|(old, new)| format!("Mode changed from {old} to {new}."));
+        modes.or_else(|| {
+            self.hunks
+                .is_empty()
+                .then(|| match (&self.original, self.change) {
+                    (Some(original), _) => format!("Renamed from {original} without changes."),
+                    (_, Some(ChangeKind::Added | ChangeKind::Untracked)) => {
+                        "Empty file added.".into()
+                    }
+                    (_, Some(ChangeKind::Deleted)) => "Empty file deleted.".into(),
+                    _ => "No differences in content.".into(),
+                })
+        })
+    }
 }
 
 /// Content fingerprint that detects later edits; it is not cryptographic.
@@ -156,24 +210,37 @@ pub struct FileDiff {
 pub struct Fingerprint(u64);
 
 impl Fingerprint {
-    /// Fingerprint `bytes`. A missing file has the fingerprint of no bytes.
+    /// Fingerprint `bytes`.
     pub fn of(bytes: &[u8]) -> Self {
-        Self(fnv1a(bytes))
+        let mut hash = Fnv::default();
+        hash.add(bytes);
+        Self(hash.finish())
     }
 }
 
-/// Deterministic 64-bit FNV-1a hash.
-pub(crate) fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x100000001b3);
+/// Deterministic 64-bit FNV-1a hash, fed in pieces.
+pub(crate) struct Fnv(u64);
+
+impl Default for Fnv {
+    fn default() -> Self {
+        Self(0xcbf29ce484222325)
     }
-    hash
+}
+
+impl Fnv {
+    pub(crate) fn add(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+        }
+    }
+
+    pub(crate) fn finish(&self) -> u64 {
+        self.0
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EditOp {
+pub(crate) enum EditOp {
     Equal(usize, usize),
     Delete(usize),
     Insert(usize),
@@ -345,165 +412,144 @@ fn inline_pair(old_line: &str, new_line: &str) -> Option<Vec<DiffSpan>> {
     }
 }
 
-/// Compute a structured, token-aware in-place diff between `old` and `new`.
-pub fn diff_text(path: impl Into<String>, old: &str, new: &str, context: usize) -> FileDiff {
-    let path = path.into();
-    let old_lines: Vec<&str> = old.lines().collect();
-    let new_lines: Vec<&str> = new.lines().collect();
-    let ops = diff_slices(&old_lines, &new_lines);
+/// One line of a file and whether a newline ends it.
+#[derive(PartialEq, Eq)]
+pub(crate) struct TextLine {
+    pub text: String,
+    pub terminated: bool,
+}
 
-    // Convert raw edit ops into rich DiffLines, pairing Delete+Insert runs in place.
+fn split(text: &str) -> Vec<TextLine> {
+    text.split_inclusive('\n')
+        .map(|line| TextLine {
+            text: line.strip_suffix('\n').unwrap_or(line).to_owned(),
+            terminated: line.ends_with('\n'),
+        })
+        .collect()
+}
+
+/// Turn an edit script into rows, pairing similar replaced lines in place.
+/// `first` holds the line numbers of the first old and new line.
+pub(crate) fn rows(
+    ops: &[EditOp],
+    old: &[TextLine],
+    new: &[TextLine],
+    first: (usize, usize),
+) -> Vec<DiffLine> {
+    let row = |old_at: Option<usize>, new_at: Option<usize>, kind, spans| DiffLine {
+        old_line: old_at.map(|i| i + first.0),
+        new_line: new_at.map(|i| i + first.1),
+        kind,
+        spans,
+        old_unterminated: old_at.is_some_and(|i| !old[i].terminated),
+        new_unterminated: new_at.is_some_and(|i| !new[i].terminated),
+    };
+    let whole = |kind, text: &str| {
+        vec![DiffSpan {
+            kind,
+            text: text.to_owned(),
+        }]
+    };
+    let removed = |i: usize| {
+        row(
+            Some(i),
+            None,
+            LineKind::Removed,
+            whole(SpanKind::Removed, &old[i].text),
+        )
+    };
+    let added = |i: usize| {
+        row(
+            None,
+            Some(i),
+            LineKind::Added,
+            whole(SpanKind::Inserted, &new[i].text),
+        )
+    };
     let mut rows = Vec::new();
-    let mut additions = 0usize;
-    let mut deletions = 0usize;
-    let mut idx = 0;
-
-    while idx < ops.len() {
-        match ops[idx] {
-            EditOp::Equal(oi, ni) => {
-                rows.push(DiffLine {
-                    old_line: Some(oi + 1),
-                    new_line: Some(ni + 1),
-                    kind: LineKind::Context,
-                    spans: vec![DiffSpan {
-                        kind: SpanKind::Unchanged,
-                        text: old_lines[oi].to_owned(),
-                    }],
-                });
-                idx += 1;
-            }
-            EditOp::Delete(_) | EditOp::Insert(_) => {
-                let mut dels = Vec::new();
-                let mut ins = Vec::new();
-                while idx < ops.len() {
-                    match ops[idx] {
-                        EditOp::Delete(oi) => {
-                            dels.push(oi);
-                            idx += 1;
-                        }
-                        EditOp::Insert(ni) => {
-                            ins.push(ni);
-                            idx += 1;
-                        }
-                        EditOp::Equal(_, _) => break,
-                    }
-                }
-                deletions += dels.len();
-                additions += ins.len();
-
-                let pair_count = dels.len().min(ins.len());
-                for k in 0..pair_count {
-                    let oi = dels[k];
-                    let ni = ins[k];
-                    if let Some(spans) = inline_pair(old_lines[oi], new_lines[ni]) {
-                        rows.push(DiffLine {
-                            old_line: Some(oi + 1),
-                            new_line: Some(ni + 1),
-                            kind: LineKind::Modified,
-                            spans,
-                        });
-                    } else {
-                        rows.push(DiffLine {
-                            old_line: Some(oi + 1),
-                            new_line: None,
-                            kind: LineKind::Removed,
-                            spans: vec![DiffSpan {
-                                kind: SpanKind::Removed,
-                                text: old_lines[oi].to_owned(),
-                            }],
-                        });
-                        rows.push(DiffLine {
-                            old_line: None,
-                            new_line: Some(ni + 1),
-                            kind: LineKind::Added,
-                            spans: vec![DiffSpan {
-                                kind: SpanKind::Inserted,
-                                text: new_lines[ni].to_owned(),
-                            }],
-                        });
-                    }
-                }
-                for &oi in &dels[pair_count..] {
-                    rows.push(DiffLine {
-                        old_line: Some(oi + 1),
-                        new_line: None,
-                        kind: LineKind::Removed,
-                        spans: vec![DiffSpan {
-                            kind: SpanKind::Removed,
-                            text: old_lines[oi].to_owned(),
-                        }],
-                    });
-                }
-                for &ni in &ins[pair_count..] {
-                    rows.push(DiffLine {
-                        old_line: None,
-                        new_line: Some(ni + 1),
-                        kind: LineKind::Added,
-                        spans: vec![DiffSpan {
-                            kind: SpanKind::Inserted,
-                            text: new_lines[ni].to_owned(),
-                        }],
-                    });
-                }
+    for run in ops.chunk_by(|a, b| matches!(a, EditOp::Equal(..)) == matches!(b, EditOp::Equal(..)))
+    {
+        let (mut dels, mut ins) = (Vec::new(), Vec::new());
+        for op in run {
+            match *op {
+                EditOp::Equal(o, n) => rows.push(row(
+                    Some(o),
+                    Some(n),
+                    LineKind::Context,
+                    whole(SpanKind::Unchanged, &old[o].text),
+                )),
+                EditOp::Delete(i) => dels.push(i),
+                EditOp::Insert(i) => ins.push(i),
             }
         }
+        let pairs = dels.len().min(ins.len());
+        for (&o, &n) in dels.iter().zip(&ins) {
+            if let Some(spans) = inline_pair(&old[o].text, &new[n].text) {
+                rows.push(row(Some(o), Some(n), LineKind::Modified, spans));
+            } else {
+                rows.extend([removed(o), added(n)]);
+            }
+        }
+        rows.extend(dels[pairs..].iter().map(|&i| removed(i)));
+        rows.extend(ins[pairs..].iter().map(|&i| added(i)));
     }
+    rows
+}
 
-    // Group changed rows with `context` surrounding unchanged lines into hunks.
-    let changed: Vec<usize> = rows
+/// Compute a structured, token-aware in-place diff between two texts, such as
+/// two sides of a conflict. It cannot be staged.
+pub fn diff_text(path: RepoPath, old: &str, new: &str, context: usize) -> FileDiff {
+    let (old_lines, new_lines) = (split(old), split(new));
+    let ops = diff_slices(&old_lines, &new_lines);
+    let rows = rows(&ops, &old_lines, &new_lines, (1, 1));
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for (at, _) in rows
         .iter()
         .enumerate()
-        .filter_map(|(i, r)| (r.kind != LineKind::Context).then_some(i))
-        .collect();
-    if changed.is_empty() {
-        return FileDiff {
-            path,
-            hunks: Vec::new(),
-            additions: 0,
-            deletions: 0,
-            binary: false,
-            worktree_fingerprint: None,
-            context,
-        };
-    }
-
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-    for pos in changed {
-        let start = pos.saturating_sub(context);
-        let end = (pos + context + 1).min(rows.len());
-        if let Some(last) = ranges.last_mut()
-            && start <= last.1
-        {
-            last.1 = last.1.max(end);
-        } else {
-            ranges.push((start, end));
+        .filter(|(_, r)| r.kind != LineKind::Context)
+    {
+        let (start, end) = (
+            at.saturating_sub(context),
+            (at + context + 1).min(rows.len()),
+        );
+        match ranges.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => ranges.push((start, end)),
         }
     }
-
-    let mut hunks = Vec::with_capacity(ranges.len());
-    for (start, end) in ranges {
-        let slice = rows[start..end].to_vec();
-        let old_start = slice.iter().find_map(|r| r.old_line).unwrap_or(1);
-        let new_start = slice.iter().find_map(|r| r.new_line).unwrap_or(1);
-        let old_count = slice.iter().filter(|r| r.old_line.is_some()).count();
-        let new_count = slice.iter().filter(|r| r.new_line.is_some()).count();
-        hunks.push(DiffHunk {
-            old_start,
-            old_count,
-            new_start,
-            new_count,
-            lines: slice,
-        });
-    }
-
+    let hunks = ranges
+        .into_iter()
+        .map(|(start, end)| {
+            let lines = rows[start..end].to_vec();
+            DiffHunk {
+                old_start: lines.iter().find_map(|r| r.old_line).unwrap_or(0),
+                old_count: lines.iter().filter(|r| r.old_line.is_some()).count(),
+                new_start: lines.iter().find_map(|r| r.new_line).unwrap_or(0),
+                new_count: lines.iter().filter(|r| r.new_line.is_some()).count(),
+                lines,
+                patch: Vec::new(),
+            }
+        })
+        .collect();
     FileDiff {
         path,
+        original: None,
+        change: None,
         hunks,
-        additions,
-        deletions,
+        additions: ops
+            .iter()
+            .filter(|op| matches!(op, EditOp::Insert(_)))
+            .count(),
+        deletions: ops
+            .iter()
+            .filter(|op| matches!(op, EditOp::Delete(_)))
+            .count(),
         binary: false,
-        worktree_fingerprint: None,
+        oversized: false,
+        modes: None,
+        comparison: None,
         context,
+        fingerprint: Fingerprint::of(&[old.as_bytes(), b"\0", new.as_bytes()].concat()),
     }
 }
 
@@ -515,7 +561,7 @@ mod tests {
     fn pairs_modified_lines_in_place_at_token_boundaries() {
         let old = "fn greet(name: &str) {\n    println!(\"Hello, {name}\");\n}\n";
         let new = "fn greet(user: &str) {\n    println!(\"Hello, {user}\");\n}\n";
-        let diff = diff_text("src/lib.rs", old, new, 2);
+        let diff = diff_text("src/lib.rs".try_into().unwrap(), old, new, 2);
         assert_eq!(diff.additions, 2);
         assert_eq!(diff.deletions, 2);
         assert_eq!(diff.hunks.len(), 1);
