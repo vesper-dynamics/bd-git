@@ -31,6 +31,23 @@ impl Conflict {
         (!text.contains('\0')).then_some(text)
     }
 
+    /// What each side changed, and how the file on disk differs from “ours”.
+    /// A side that is binary or not UTF-8 has no lines to show.
+    pub fn comparisons(&self, context: usize) -> [(&'static str, FileDiff); 3] {
+        let compare = |old: &Option<Vec<u8>>, new: &Option<Vec<u8>>| {
+            let (old, new) = (old.as_deref(), new.as_deref());
+            between(&self.path, old, new, context)
+        };
+        [
+            ("Changed by “ours”", compare(&self.base, &self.ours)),
+            ("Changed by “theirs”", compare(&self.base, &self.theirs)),
+            (
+                "File on disk against “ours”",
+                compare(&self.ours, &self.current),
+            ),
+        ]
+    }
+
     /// Whether the file on disk still contains conflict markers.
     pub fn has_markers(&self) -> bool {
         self.current.as_deref().is_some_and(has_markers)
@@ -118,19 +135,32 @@ pub(crate) fn require_resolved(root: &Path, path: &RepoPath) -> Result<(), Error
 /// Your side against the file on disk, for display only.
 pub(crate) fn review(root: &Path, path: &RepoPath, context: usize) -> Result<FileDiff, Error> {
     let conflict = load(root, path)?;
-    let old = conflict.ours.as_deref().unwrap_or_default();
-    let new = conflict.current.as_deref().unwrap_or_default();
-    let mut diff = match (std::str::from_utf8(old), std::str::from_utf8(new)) {
-        (Ok(old), Ok(new)) if !old.contains('\0') && !new.contains('\0') => {
-            diff_text(path.clone(), old, new, context)
-        }
+    Ok(between(
+        path,
+        conflict.ours.as_deref(),
+        conflict.current.as_deref(),
+        context,
+    ))
+}
+
+fn between(path: &RepoPath, old: Option<&[u8]>, new: Option<&[u8]>, context: usize) -> FileDiff {
+    let text = |side: Option<&[u8]>| {
+        let text = std::str::from_utf8(side.unwrap_or_default()).ok()?;
+        (!text.contains('\0')).then(|| text.to_owned())
+    };
+    let mut diff = match (text(old), text(new)) {
+        (Some(old), Some(new)) => diff_text(path.clone(), &old, &new, context),
         _ => FileDiff {
             binary: true,
             ..diff_text(path.clone(), "", "", context)
         },
     };
-    diff.change = Some(ChangeKind::Conflicted);
-    Ok(diff)
+    diff.change = Some(match (old, new) {
+        (Some(_), None) => ChangeKind::Deleted,
+        (None, Some(_)) => ChangeKind::Added,
+        _ => ChangeKind::Conflicted,
+    });
+    diff
 }
 
 #[cfg(test)]

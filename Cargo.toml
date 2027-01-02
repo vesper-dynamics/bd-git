@@ -14,7 +14,7 @@ unused_must_use = "deny"
 
 [workspace.dependencies]
 gix = { version = "0.91", default-features = false, features = ["sha1", "sha256", "status"] }
-rustix = { version = "1.1", features = ["process"] }
+rustix = { version = "1.1", features = ["process", "termios"] }
 tempfile = "3"
 
 [package]

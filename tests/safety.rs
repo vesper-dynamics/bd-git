@@ -424,6 +424,9 @@ fn conflict_versions_sides_markers_and_deletions() {
         )
     );
     assert!(found.has_markers() && found.text().is_some());
+    let [ours, theirs, disk] = found.comparisons(3).map(|(_, diff)| diff);
+    assert_eq!((ours.additions, theirs.additions), (1, 1));
+    assert!(disk.additions > 1 && disk.comparison.is_none());
     let entry = inspect(root, 0).unwrap().files.remove(0);
     assert!(entry.is_conflicted());
     let shown = diff_file(root, &file, Comparison::Worktree, 3).unwrap();

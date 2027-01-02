@@ -77,6 +77,19 @@ pub struct DiffLine {
     pub new_unterminated: bool,
 }
 
+impl DiffLine {
+    /// What to say about the end of the file, if this line is the last one and
+    /// a final newline is missing on a side.
+    pub fn ending(&self) -> Option<&'static str> {
+        match (self.old_unterminated, self.new_unterminated, self.kind) {
+            (false, false, _) => None,
+            (true, false, LineKind::Modified) => Some("final newline added"),
+            (false, true, LineKind::Modified) => Some("final newline removed"),
+            _ => Some("no final newline"),
+        }
+    }
+}
+
 /// One contiguous change region with surrounding context lines.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffHunk {

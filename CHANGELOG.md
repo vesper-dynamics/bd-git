@@ -8,6 +8,8 @@ Everyday Git operations for both clients, exact paths, and protection for work t
 - Add operations for commit, amend with a message, undo, discard, patches, pull by merge or rebase, branches, upstreams, stashes with untracked files, annotated and remote tags, remotes, worktrees and marking conflicts resolved.
 - Keep removed work under `refs/bd-git/recovery/`, with operations to restore or delete it.
 - Refuse to overwrite untracked and ignored files. Untracked files no longer block a merge, rebase or pull.
+- Keep Ctrl+C and Ctrl+Z from interrupting a step that changes files in a shared terminal.
+- Add `Conflict::comparisons` and `DiffLine::ending`.
 - Show mode changes, links, renames and conflicts, and list every file of a large commit.
 
 Fixed: switching to a missing branch could replace a file of that name. Hunks with CRLF, without a final newline, in other encodings or of deleted files were staged wrongly or not at all. A hunk could be staged after the staged version changed. Global ignore rules were not applied.

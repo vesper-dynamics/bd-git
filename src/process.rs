@@ -3,7 +3,10 @@
 //! Reads are bounded and never write. Operations stream their output, keep the
 //! end of it for an error message, and stop politely when cancelled.
 use crate::Error;
-use rustix::process::{Pid, Signal, kill_process, kill_process_group};
+use rustix::{
+    process::{Pid, Signal, kill_process, kill_process_group},
+    termios::{LocalModes, OptionalActions, Termios, tcgetattr, tcsetattr},
+};
 use std::{
     ffi::{OsStr, OsString},
     io::{Read, Write},
@@ -59,7 +62,7 @@ impl<'a> Execution<'a> {
         self
     }
 
-    /// Stop Git once `cancelled` returns true. Steps that change the worktree
+    /// Stop Git once `cancelled` returns true, and keep returning true. Steps that change the worktree
     /// finish first, so a stop cannot leave them half done.
     pub fn with_cancel(mut self, cancelled: impl Fn() -> bool + 'a) -> Self {
         self.cancelled = Box::new(cancelled);
@@ -281,6 +284,26 @@ pub(crate) struct Run<'a> {
     pub cancellable: bool,
 }
 
+/// Keeps Ctrl+C and Ctrl+Z from reaching Git in a shared terminal while it
+/// changes files. Keys pressed meanwhile are dropped.
+struct Uninterrupted(Termios);
+
+impl Uninterrupted {
+    fn start() -> Option<Self> {
+        let before = tcgetattr(std::io::stdin()).ok()?;
+        let mut shielded = before.clone();
+        shielded.local_modes.remove(LocalModes::ISIG);
+        tcsetattr(std::io::stdin(), OptionalActions::Now, &shielded).ok()?;
+        Some(Self(before))
+    }
+}
+
+impl Drop for Uninterrupted {
+    fn drop(&mut self) {
+        let _ = tcsetattr(std::io::stdin(), OptionalActions::Flush, &self.0);
+    }
+}
+
 /// Run Git for an operation, passing its output on while it works.
 pub(crate) fn run(root: &Path, step: &Run<'_>, execution: &mut Execution<'_>) -> Result<(), Error> {
     execution.check()?;
@@ -310,6 +333,7 @@ pub(crate) fn run(root: &Path, step: &Run<'_>, execution: &mut Execution<'_>) ->
     if step.input.is_some() {
         command.stdin(Stdio::piped());
     }
+    let _shield = (terminal && !step.cancellable).then(Uninterrupted::start);
     let mut child = command.spawn().map_err(unavailable)?;
     if let Some(input) = step.input {
         drop(feed(&mut child, input));
@@ -361,7 +385,10 @@ pub(crate) fn run(root: &Path, step: &Run<'_>, execution: &mut Execution<'_>) ->
     match exited {
         // It finished before the request to stop reached it.
         Some((status, _)) if status.success() => Ok(()),
-        Some(_) if stop.is_some() => Err(Error::Cancelled),
+        // A terminal interrupts Git directly, maybe before it was asked here.
+        Some(_) if stop.is_some() || (step.cancellable && (execution.cancelled)()) => {
+            Err(Error::Cancelled)
+        }
         _ => Err(Error::Command(message(&tail))),
     }
 }

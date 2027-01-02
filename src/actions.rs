@@ -107,7 +107,12 @@ impl Menu {
     }
 
     fn ask(&mut self, purpose: Purpose, root: &Path, catalog: &Catalog) {
-        let form = Form::new(purpose, root, catalog);
+        // A new repository belongs beside this one, not inside it.
+        let base = match purpose {
+            Purpose::Clone | Purpose::Init => root.parent().unwrap_or(root),
+            _ => root,
+        };
+        let form = Form::new(purpose, base, catalog);
         self.add(format!("{}…", form.title), Intent::Ask(form));
     }
 
@@ -386,6 +391,8 @@ fn repository(m: &mut Menu, root: &Path, snapshot: &Snapshot, catalog: &Catalog)
     if snapshot.status.staged > 0 {
         m.ask(Purpose::Export(PatchSource::Staged), root, catalog);
     }
+    m.ask(Purpose::Clone, root, catalog);
+    m.ask(Purpose::Init, root, catalog);
 }
 
 fn file(m: &mut Menu, entry: &FileEntry, born: bool) {
