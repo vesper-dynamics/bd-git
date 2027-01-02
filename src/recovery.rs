@@ -195,6 +195,54 @@ pub(crate) fn save(root: &Path, reason: &str, scope: Scope<'_>) -> Result<Option
             tree()?
         }
     };
+    // Check the actual blob that would be kept, including any filters
+    // applied by update-index. Never discard bytes Git normalized away.
+    if !matches!(scope, Scope::Staged(_)) {
+        for entry in crate::status::entries(root, None)? {
+            if entry.worktree.is_none()
+                || entry.is_untracked()
+                || matches!(scope, Scope::Disk(paths) if !paths.contains(&entry.path))
+            {
+                continue;
+            }
+            let path = &entry.path;
+            let file = root.join(path);
+            match std::fs::symlink_metadata(&file) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return Err(Error::Status),
+                Ok(m) if m.is_symlink() => continue,
+                Ok(m) if !m.is_file() => {
+                    return Err(Error::refused(format!("Cannot keep {path} as a file.")));
+                }
+                _ => {}
+            }
+            let raw = read(
+                root,
+                &[
+                    OsStr::new("hash-object"),
+                    OsStr::new("--no-filters"),
+                    OsStr::new("--"),
+                    path.as_os_str(),
+                ],
+            )?;
+            let saved = read(
+                root,
+                &[
+                    OsStr::new("ls-tree"),
+                    OsStr::new("-z"),
+                    OsStr::new("--format=%(objectname)"),
+                    OsStr::new(&disk_tree),
+                    OsStr::new("--"),
+                    path.as_os_str(),
+                ],
+            )?;
+            if raw.strip_suffix(b"\n") != saved.strip_suffix(b"\0") || saved.is_empty() {
+                return Err(Error::refused(format!(
+                    "Git changes the bytes of {path} when saving it. Keep an exact copy outside the repository first."
+                )));
+            }
+        }
+    }
     if disk_tree == base_tree && staged_tree == base_tree {
         return Ok(None);
     }

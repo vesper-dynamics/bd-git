@@ -423,6 +423,7 @@ pub fn stage_hunk(root: &Path, diff: &FileDiff, hunk: usize) -> Result<(), Error
         return Err(Error::Invalid);
     }
     recheck(&root, diff)?;
+    crate::index::keep_staged(&root, &diff.path)?;
     if matches!(
         diff.change,
         Some(ChangeKind::Deleted | ChangeKind::Added | ChangeKind::Untracked)

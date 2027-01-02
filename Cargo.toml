@@ -62,3 +62,7 @@ required-features = ["repository"]
 [[test]]
 name = "setup"
 required-features = ["repository"]
+
+[[test]]
+name = "preservation"
+required-features = ["repository"]

@@ -22,6 +22,7 @@ pub struct Conflict {
     pub theirs: Option<Vec<u8>>,
     /// The regular file on disk, as it is now.
     pub current: Option<Vec<u8>>,
+    marker_size: usize,
 }
 
 impl Conflict {
@@ -50,19 +51,33 @@ impl Conflict {
 
     /// Whether the file on disk still contains conflict markers.
     pub fn has_markers(&self) -> bool {
-        self.current.as_deref().is_some_and(has_markers)
+        self.current
+            .as_deref()
+            .is_some_and(|bytes| has_markers(bytes, self.marker_size))
     }
 }
 
-/// Git's markers start a line with seven equal characters and then a space.
-fn has_markers(bytes: &[u8]) -> bool {
-    let starts = |marker: &[u8]| {
-        bytes.split(|&b| b == b'\n').any(|line| {
-            line.strip_prefix(marker)
-                .is_some_and(|rest| matches!(rest.first(), None | Some(b' ' | b'\r')))
-        })
-    };
-    starts(b"<<<<<<<") || starts(b">>>>>>>")
+fn marker_size(root: &Path, path: &RepoPath) -> Result<usize, Error> {
+    let args = ["check-attr", "-z", "conflict-marker-size", "--"].map(OsStr::new);
+    let result = read(root, &[&args[..], &[path.as_os_str()]].concat())?;
+    let value = fields(&result).nth(2).ok_or(Error::Status)?;
+    Ok(match value {
+        b"unspecified" | b"set" | b"unset" => 7,
+        _ => std::str::from_utf8(value)
+            .ok()
+            .and_then(|v| v.parse::<i32>().ok())
+            .map(|n| if n > 0 { n as usize } else { 7 })
+            .ok_or_else(|| Error::refused("Cannot determine the conflict marker size."))?,
+    })
+}
+
+fn has_markers(bytes: &[u8], size: usize) -> bool {
+    bytes.split(|&b| b == b'\n').any(|line| {
+        matches!(line.first(), Some(b'<' | b'>'))
+            && line.len() >= size
+            && line[..size].iter().all(|b| *b == line[0])
+            && matches!(line.get(size), None | Some(b' ' | b'\r'))
+    })
 }
 
 /// Read all versions of a conflicted file.
@@ -113,6 +128,7 @@ fn load(root: &Path, path: &RepoPath) -> Result<Conflict, Error> {
     };
     let [base, ours, theirs] = sides;
     Ok(Conflict {
+        marker_size: marker_size(root, path)?,
         path: path.clone(),
         base,
         ours,
@@ -124,7 +140,12 @@ fn load(root: &Path, path: &RepoPath) -> Result<Conflict, Error> {
 pub(crate) fn require_resolved(root: &Path, path: &RepoPath) -> Result<(), Error> {
     let on_disk = root.join(path);
     let plain = fs::symlink_metadata(&on_disk).is_ok_and(|metadata| metadata.is_file());
-    if plain && has_markers(&fs::read(&on_disk).map_err(|_| Error::Status)?) {
+    if plain
+        && has_markers(
+            &fs::read(&on_disk).map_err(|_| Error::Status)?,
+            marker_size(root, path)?,
+        )
+    {
         return Err(Error::refused(format!(
             "{path} still contains conflict markers. Edit it, or choose “Mark resolved as it is”."
         )));
@@ -165,7 +186,9 @@ fn between(path: &RepoPath, old: Option<&[u8]>, new: Option<&[u8]>, context: usi
 
 #[cfg(test)]
 mod tests {
-    use super::has_markers;
+    fn has_markers(bytes: &[u8]) -> bool {
+        super::has_markers(bytes, 7)
+    }
 
     #[test]
     fn markers_are_recognised_only_as_git_writes_them() {

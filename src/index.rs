@@ -49,8 +49,7 @@ pub fn stage(root: &Path, path: &RepoPath) -> Result<(), Error> {
     if entry.is_conflicted() {
         conflict::require_resolved(&root, path)?;
     }
-    if entry.worktree == Some(ChangeKind::Deleted) && entry.staged.is_some() {
-        // The staged version is the only copy left.
+    if only_staged(&entry) {
         keep_staged(&root, path)?;
     }
     add(&root, &[path])
@@ -69,13 +68,13 @@ pub fn stage_all(root: &Path) -> Result<(), Error> {
     }
     let kept: Vec<RepoPath> = files
         .iter()
-        .filter(|entry| entry.worktree == Some(ChangeKind::Deleted) && entry.staged.is_some())
+        .filter(|entry| only_staged(entry))
         .map(|entry| entry.path.clone())
         .collect();
     if !kept.is_empty() {
         recovery::save(
             &root,
-            "Staged versions of deleted files",
+            "Staged versions before staging all",
             Scope::Staged(&kept),
         )?;
     }
