@@ -1,5 +1,11 @@
 # Changes
 
+## 0.6.1 · Unreleased
+
+Add `report::status` and `report::diff`, which return Git's own text for a directory with byte, time and cancellation limits. bd-agent uses them for its read-only tools.
+
+The rest of the package is behind the new default feature `repository`. Without default features only `report` remains, and gix is not a dependency.
+
 ## 0.6.0 · Unreleased
 
 One inspection, named comparisons and errors that describe themselves. There are no compatibility aliases.

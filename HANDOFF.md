@@ -7,6 +7,8 @@ Updated 2027-01-02.
 - Reads status, comparisons, history and divergence through gix without fetching.
 - Reviewed plans cover everyday operations, from staging hunks to rebase and
   stash. Changed input refuses to run. Used by Spool, bd-vcs and Edit.
+- `report` returns Git's own status and diff text. bd-agent's tools use it
+  without the `repository` feature, so Weft does not depend on gix.
 
 ## Broken or untested
 

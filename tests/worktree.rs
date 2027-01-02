@@ -348,3 +348,58 @@ fn oversized_commit_tree_fails_instead_of_reporting_partial_deletions() {
         Err(bd_git::Error::Status)
     );
 }
+
+/// A reader of `report` must see exactly what Git prints for the same command,
+/// including from a subdirectory and when Git refuses.
+#[test]
+fn reports_match_git_output_and_errors() {
+    use bd_git::report::{self, Limits, ReportError};
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    let limits = Limits {
+        max_bytes: 12288,
+        timeout: std::time::Duration::from_secs(5),
+    };
+    let outside = report::status(root, limits, || false).unwrap_err();
+    assert!(matches!(outside, ReportError::Failed(line) if line.contains("not a git repository")));
+    git(root, &["init", "-q", "-b", "main"]);
+    fs::create_dir(root.join("sub")).unwrap();
+    for name in ["top.txt", "sub/café.txt"] {
+        fs::write(root.join(name), "one\n").unwrap();
+    }
+    git(root, &["add", "."]);
+    for name in ["top.txt", "sub/café.txt"] {
+        fs::write(root.join(name), "one\ntwo\n").unwrap();
+    }
+    fs::write(root.join("new"), "x").unwrap();
+    let index = fs::read(root.join(".git/index")).unwrap();
+    for directory in [root.to_owned(), root.join("sub")] {
+        let printed = |args: &[&str]| {
+            let output = Command::new("git")
+                .env("GIT_OPTIONAL_LOCKS", "0")
+                .current_dir(&directory)
+                .args(args)
+                .output()
+                .unwrap();
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let status = report::status(&directory, limits, || false).unwrap();
+        assert_eq!(status.text, printed(&["status", "--short", "--branch"]));
+        assert!(!status.truncated);
+        for (comparison, flag) in [
+            (Comparison::Worktree, None),
+            (Comparison::Staged, Some("--staged")),
+        ] {
+            for path in [None, Some("top.txt"), Some("café.txt")] {
+                let mut args = vec!["diff", "--no-ext-diff", "--no-textconv"];
+                args.extend(flag);
+                if let Some(path) = path {
+                    args.extend(["--", path]);
+                }
+                let diff = report::diff(&directory, comparison, path, limits, || false).unwrap();
+                assert_eq!(diff.text, printed(&args));
+            }
+        }
+    }
+    assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+}

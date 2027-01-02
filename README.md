@@ -2,7 +2,7 @@
 
 <img align="right" src="assets/repo-mark.svg" alt="Branching version history" width="96" height="96">
 
-Inspect an explicit, trusted Git worktree from a Rust application. Development version 0.6.0.
+Inspect an explicit, trusted Git worktree from a Rust application. Development version 0.6.1.
 
 Part of the [Baby Dragon](https://github.com/vesper-dynamics/baby-dragon) Rust project family.
 
@@ -15,7 +15,9 @@ Part of the [Baby Dragon](https://github.com/vesper-dynamics/baby-dragon) Rust p
 
 `diff_file(root, path, comparison, context)` reads one file's changes for either `Comparison::Staged` or `Comparison::Worktree`. The returned `FileDiff` carries its context and a worktree `Fingerprint`, so `stage_hunk` and `unstage_hunk` can recheck it and return `Error::Stale` if the file changed.
 
-Pass the worktree root. An invalid path, bare repository or failed comparison returns an error. The branch label is lossy display text. Keep identity and action targets separate. Reads are synchronous and can race with external changes. Refresh before any decision about repository state.
+`report::status` and `report::diff` return the text that Git itself prints, for a reader that expects it. They accept any directory inside a worktree, apply the person's Git configuration, and stop the process on a timeout or cancellation. They are all that remains without the default `repository` feature, which brings in gix.
+
+Pass the worktree root to the typed reads. An invalid path, bare repository or failed comparison returns an error. The branch label is lossy display text. Keep identity and action targets separate. Reads are synchronous and can race with external changes. Refresh before any decision about repository state.
 
 [gitoxide](https://docs.rs/gix/0.91.0/gix/) supplies the implementation via gix 0.91 with status and both object hash features. Its manifest offers MIT or Apache-2.0. The adapter opens with isolated settings and requests untracked files explicitly. See [trusted inputs](SECURITY.md).
 

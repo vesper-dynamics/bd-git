@@ -2,26 +2,49 @@
 members = []
 resolver = "3"
 
-[workspace.dependencies]
-gix = { version = "0.91", default-features = false, features = ["sha1", "sha256", "status"] }
-
-[package]
-name = "bd-git"
-version = "0.6.0"
+[workspace.package]
+version = "0.6.1"
 edition = "2024"
 license = "MIT"
 publish = false
-description = "Local Git inspection for Baby Dragon applications"
 
-[dependencies]
-gix.workspace = true
-
-[lints.rust]
+[workspace.lints.rust]
 unsafe_code = "forbid"
 unused_must_use = "deny"
 
-[dev-dependencies]
+[workspace.dependencies]
+gix = { version = "0.91", default-features = false, features = ["sha1", "sha256", "status"] }
 tempfile = "3"
+
+[package]
+name = "bd-git"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Local Git inspection for Baby Dragon applications"
+
+[features]
+default = ["repository"]
+# Typed reads and reviewed actions. Without it only `report` remains.
+repository = ["dep:gix"]
+
+[dependencies]
+gix = { workspace = true, optional = true }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[[test]]
+name = "worktree"
+required-features = ["repository"]
+
+[[test]]
+name = "workflow"
+required-features = ["repository"]
 
 [profile.dev]
 debug = 0
