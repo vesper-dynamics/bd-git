@@ -64,7 +64,7 @@ pub use {
     refs::Branch,
     repository::{discover, editable_file, untracked_file},
     setup::{CloneOptions, RemoteUrl, clone, init},
-    status::{ChangeKind, FileEntry, Snapshot, Status, inspect},
+    status::{ChangeKind, CommitBase, FileEntry, Snapshot, Status, inspect},
 };
 
 /// Which two sides of a worktree a file comparison reads.

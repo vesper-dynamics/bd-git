@@ -18,7 +18,6 @@ pub(super) fn commit(root: &Path, c: &Catalog, operation: &Operation) -> Result<
     } else {
         ""
     };
-    // Git drops its locks and leaves the branch alone when a commit is stopped.
     match operation {
         Operation::Commit(text) => {
             if staged == 0 {
@@ -129,7 +128,11 @@ pub(super) fn files(root: &Path, c: &Catalog, operation: &Operation) -> Result<P
                         reason: format!("Discarded changes in {path}"),
                         paths: vec![path.clone()],
                     }),
-                    with_path(&["restore", "--worktree", "--"], path.as_path()),
+                    Step::Discard {
+                        path: path.clone(),
+                        expected: guard::disk_id(&root.join(path))?,
+                        patch: None,
+                    },
                 ],
             )
             .risk(Risk::Removes))
@@ -150,7 +153,11 @@ pub(super) fn files(root: &Path, c: &Catalog, operation: &Operation) -> Result<P
                         reason: format!("Discarded hunk in {path}"),
                         paths: vec![path.clone()],
                     }),
-                    with_input(git(args), input),
+                    Step::Discard {
+                        path: path.clone(),
+                        expected: guard::disk_id(&root.join(path))?,
+                        patch: Some((args.into_iter().map(String::from).collect(), input)),
+                    },
                 ],
             )
             .risk(Risk::Removes))
@@ -165,8 +172,13 @@ pub(super) fn files(root: &Path, c: &Catalog, operation: &Operation) -> Result<P
                 args.extend(last);
                 args
             };
-            process::write(root, &base(&["--check", "-"]), patch, None)?;
-            let listed = process::write(root, &base(&["--numstat", "-z", "-"]), patch, None)?;
+            // --check --index can actually check out missing files. Check both
+            // sides separately. The index check also requires every source
+            // (including a rename source omitted by numstat) to be tracked.
+            let check = |args: &[&str]| process::write(root, args, patch, None);
+            check(&["apply", "--check", "--whitespace=nowarn", "-"])?;
+            check(&["apply", "--cached", "--check", "--whitespace=nowarn", "-"])?;
+            let listed = check(&["apply", "--numstat", "-z", "-"])?;
             let names: Vec<String> = fields(&listed)
                 .filter_map(|f| f.splitn(3, |&b| b == b'\t').nth(2).map(crate::path::escape))
                 .collect();
@@ -184,17 +196,39 @@ pub(super) fn files(root: &Path, c: &Catalog, operation: &Operation) -> Result<P
             if names.len() > 20 {
                 details.push_str(&format!("\n- and {} more", names.len() - 20));
             }
-            Ok(Plan::new(
-                "Apply patch",
-                details,
-                [with_input(git(base(&["-"])), patch.clone())],
-            ))
+            // Numstat reports only the destination of a rename. Include
+            // Git's quoted summary for deletes, copies and old names.
+            let summary = check(&["apply", "--summary", "-"])?;
+            for line in summary
+                .split(|b| *b == b'\n')
+                .filter(|line| !line.is_empty())
+                .take(20)
+            {
+                details.push_str(&format!("\n{}", crate::path::escape(line)));
+            }
+            let mut steps = Vec::new();
+            details.push_str("\nA patch can replace, rename or delete files.");
+            if !c.tracked_clean {
+                details.push_str(" Tracked edits are kept in Recovery.");
+                steps.push(Step::Keep(Kept::Everything {
+                    reason: "Before applying a patch".into(),
+                }));
+            }
+            steps.push(with_input(git(base(&["-"])), patch.clone()));
+            Ok(Plan::new("Apply patch", details, steps).risk(Risk::Removes))
         }
         _ => Err(Error::Invalid),
     }
 }
 
 pub(super) fn stash(root: &Path, c: &Catalog, operation: &Operation) -> Result<Plan, Error> {
+    // Git cannot compare-and-delete a single entry in a longer reflog.
+    if c.stashes.len() > 1 && matches!(operation, Operation::StashDrop(_) | Operation::StashPop(_))
+    {
+        return Err(Error::refused(
+            "Git cannot safely remove one of several stashes while another writer may move the list. Use Apply to keep the entries.",
+        ));
+    }
     match operation {
         Operation::StashSave {
             message: text,
@@ -223,7 +257,12 @@ pub(super) fn stash(root: &Path, c: &Catalog, operation: &Operation) -> Result<P
                 "Stash changes",
                 format!("Save {what} and remove them from the worktree. {rest} files stay."),
                 [git(args)],
-            ))
+            )
+            .guard(if *untracked {
+                guard::other_files(root, false)?.1
+            } else {
+                Vec::new()
+            }))
         }
         Operation::StashApply(s) | Operation::StashPop(s) => {
             known_stash(c, s)?;
@@ -235,15 +274,14 @@ pub(super) fn stash(root: &Path, c: &Catalog, operation: &Operation) -> Result<P
             } else {
                 "Keep the stash."
             };
+            let mut steps = vec![git(["stash", "apply", "--index", &s.id])];
+            if pop {
+                steps.push(Step::DropStash(c.stashes.clone()));
+            }
             Ok(Plan::new(
                 if pop { "Pop stash" } else { "Apply stash" },
                 format!("Bring back {} ({}). {note}", s.summary, s.selector),
-                [git([
-                    "stash",
-                    if pop { "pop" } else { "apply" },
-                    "--index",
-                    &s.selector,
-                ])],
+                steps,
             ))
         }
         Operation::StashDrop(s) => {
@@ -260,7 +298,7 @@ pub(super) fn stash(root: &Path, c: &Catalog, operation: &Operation) -> Result<P
                         kind: "changes".into(),
                         reason: "Dropped stash".into(),
                     }),
-                    git(["stash", "drop", "--quiet", &s.selector]),
+                    Step::DropStash(c.stashes.clone()),
                 ],
             )
             .risk(Risk::Removes))

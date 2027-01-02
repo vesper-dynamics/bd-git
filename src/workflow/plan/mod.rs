@@ -2,7 +2,7 @@
 use super::{
     Catalog, ConflictSide, Kept, Operation, PullMode, RecoveryKind, Risk, Step, Upstream,
     guard::{
-        added, branch, clean, count, hash, head, idle, known_remote, known_stash, protect,
+        self, added, branch, clean, count, hash, head, idle, known_remote, known_stash, protect,
         protect_from, refuse_lost, remote_guard,
     },
 };
@@ -10,7 +10,7 @@ use crate::{
     Error, RepoPath,
     conflict::{self, conflict},
     patch::{self, Apply},
-    process::{self, fields, one, read},
+    process::{self, fields, one},
     refs::check_name,
     repository::{commit_id, exact_commit, short},
     status::entries,

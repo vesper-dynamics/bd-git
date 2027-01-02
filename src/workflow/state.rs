@@ -210,7 +210,7 @@ fn upstream(root: &Path, branch: &str) -> Option<Upstream> {
     })
 }
 
-fn stashes(root: &Path) -> Result<Vec<Stash>, Error> {
+pub(super) fn stashes(root: &Path) -> Result<Vec<Stash>, Error> {
     // Any `log.date` or `log.showSignature` setting would change the selector.
     let args = [
         "-c",

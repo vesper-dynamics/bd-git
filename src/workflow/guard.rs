@@ -73,9 +73,8 @@ pub(super) fn known_stash(c: &Catalog, s: &Stash) -> Result<(), Error> {
 pub(super) fn protect(root: &Path, listings: &[&[&str]]) -> Result<(), Error> {
     let mut incoming = BTreeSet::new();
     for args in listings {
-        for field in fields(&read(root, args)?) {
-            // A log separates commits with a newline before the next name.
-            let name = field.strip_prefix(b"\n").unwrap_or(field);
+        // All producers use -z. Even a leading LF belongs to the name.
+        for name in fields(&read(root, args)?) {
             if !name.is_empty() {
                 incoming.insert(RepoPath::new(name)?);
             }
@@ -118,6 +117,14 @@ pub(super) fn added<'a>(from: &'a str, to: &'a str) -> [&'a str; 8] {
     ]
 }
 
+pub(super) fn tracking(root: &Path) -> Result<String, Error> {
+    let name = crate::process::one(root, &["rev-parse", "--symbolic-full-name", "@{upstream}"])?;
+    if !name.starts_with("refs/remotes/") || name.contains(char::REPLACEMENT_CHARACTER) {
+        return Err(Error::refused("Cannot identify the upstream tracking ref."));
+    }
+    Ok(name)
+}
+
 pub(super) fn remote_guard(root: &Path, remote: &str) -> Result<Vec<u64>, Error> {
     // URLs are only hashed, so a review never carries a password.
     Ok(vec![
@@ -127,21 +134,53 @@ pub(super) fn remote_guard(root: &Path, remote: &str) -> Result<Vec<u64>, Error>
             &["remote", "get-url", "--push", "--all", remote],
         )?),
         hash(
-            &read(
+            &crate::process::read_bounded(
                 root,
-                &["config", "--get-all", &format!("remote.{remote}.fetch")],
-            )
-            .unwrap_or_default(),
+                &[
+                    "config",
+                    "--null",
+                    "--get-all",
+                    &format!("remote.{remote}.fetch"),
+                ],
+                READ_LIMIT,
+                &[0, 1], // A remote may have no configured fetch refspec.
+            )?
+            .ok_or(Error::Status)?,
         ),
     ])
 }
 
+/// Include contents and modes, not just the names porcelain reports.
+/// Do not read through links or block on special files.
+pub(super) fn other_files(root: &Path, ignored: bool) -> Result<(Vec<String>, Vec<u64>), Error> {
+    let mut args = vec!["ls-files", "--others", "--exclude-standard", "-z"];
+    if ignored {
+        args.push("--ignored");
+    }
+    let listed = read(root, &args)?;
+    let mut names = Vec::new();
+    let mut guard = vec![hash(&listed)];
+    for field in fields(&listed) {
+        let path = RepoPath::new(field)?;
+        let file = root.join(&path);
+        guard.push(disk_id(&file)?.ok_or(Error::Stale)?);
+        names.push(path.to_string());
+    }
+    Ok((names, guard))
+}
+
 /// Everything an operation could depend on. Status alone is not enough: an
 /// edit that keeps the same status must invalidate a review as well.
-pub(super) fn state_guard(root: &Path, git_dir: &Path, c: &Catalog) -> Result<Vec<u64>, Error> {
+pub(super) fn state_guard(
+    root: &Path,
+    git_dir: &Path,
+    c: &Catalog,
+    index: u64,
+) -> Result<Vec<u64>, Error> {
     let mut out = vec![hash(
         format!("{:?}", (&c.branch, &c.head, c.integration)).as_bytes(),
     )];
+    out.push(index);
     let plain = [
         "--no-ext-diff",
         "--no-textconv",
@@ -150,7 +189,6 @@ pub(super) fn state_guard(root: &Path, git_dir: &Path, c: &Catalog) -> Result<Ve
     ];
     for args in [
         &["status", "--porcelain=v1", "-z", "--untracked-files=all"][..],
-        &["ls-files", "--stage", "-z"][..],
         &[&["diff"][..], &plain].concat(),
         &[&["diff", "--cached"][..], &plain].concat(),
     ] {
@@ -158,7 +196,7 @@ pub(super) fn state_guard(root: &Path, git_dir: &Path, c: &Catalog) -> Result<Ve
     }
     for path in &c.conflicts {
         // A combined diff leaves out parts that equal one side.
-        out.push(std::fs::read(root.join(path)).map_or(0, |bytes| hash(&bytes)));
+        out.push(disk_id(&root.join(path))?.unwrap_or(0));
     }
     if c.integration.is_none() {
         return Ok(out);
@@ -175,6 +213,7 @@ pub(super) fn state_guard(root: &Path, git_dir: &Path, c: &Catalog) -> Result<Ve
         "rebase-merge/stopped-sha",
         "rebase-merge/msgnum",
         "rebase-apply/next",
+        "rebase-apply/orig-head",
     ] {
         let path = git_dir.join(marker);
         out.push(match std::fs::metadata(&path) {
@@ -196,4 +235,47 @@ pub(super) fn count(root: &Path, range: &str) -> Result<u64, Error> {
         .first()
         .and_then(|n| n.parse().ok())
         .ok_or(Error::Status)
+}
+
+pub(super) fn disk_id(file: &Path) -> Result<Option<u64>, Error> {
+    use std::{
+        fs,
+        io::Read,
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
+    };
+    let meta = match fs::symlink_metadata(file) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(Error::Status),
+    };
+    let mut digest = Fnv::default();
+    digest.add(&meta.mode().to_le_bytes());
+    if meta.is_symlink() {
+        digest.add(
+            fs::read_link(file)
+                .map_err(|_| Error::Status)?
+                .as_os_str()
+                .as_encoded_bytes(),
+        );
+    } else if meta.is_file() {
+        let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+        let mut input = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(flags.bits() as i32)
+            .open(file)
+            .map_err(|_| Error::Status)?;
+        let mut buf = [0; 65536];
+        loop {
+            let n = input.read(&mut buf).map_err(|_| Error::Status)?;
+            if n == 0 {
+                break;
+            }
+            digest.add(&buf[..n]);
+        }
+    } else {
+        return Err(Error::refused(
+            "Cannot safely review a directory or special file.",
+        ));
+    }
+    Ok(Some(digest.finish()))
 }

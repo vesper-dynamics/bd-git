@@ -1,8 +1,11 @@
 //! Explicit reviewed Git workflows. No network or mutation occurs while
 //! discovering or preparing actions.
+mod commit;
+mod discard;
 mod guard;
 mod operation;
 mod plan;
+mod remove;
 mod state;
 
 use crate::{
@@ -40,13 +43,19 @@ pub enum Risk {
 enum Step {
     /// Keep a copy of work. Later steps do not run if this fails.
     Keep(Kept),
+    DropStash(Vec<Stash>),
+    Discard {
+        path: RepoPath,
+        expected: Option<u64>,
+        patch: Option<(Vec<String>, Vec<u8>)>,
+    },
     Git {
         args: Vec<OsString>,
         input: Option<Vec<u8>>,
         cancellable: bool,
     },
     /// Join the upstream that the fetch before this step just read.
-    Join(PullMode),
+    Join(PullMode, Upstream, String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,6 +87,7 @@ pub struct Review {
     risk: Risk,
     /// The repository as it was reviewed.
     state: Vec<u64>,
+    base: crate::CommitBase,
     /// Further facts this operation depends on.
     guard: Vec<u64>,
 }
@@ -115,7 +125,7 @@ impl Review {
 
     /// Execute only if the same reviewed operation and state still match.
     ///
-    /// - [`Error::Stale`]: something changed since the review; nothing ran.
+    /// - [`Error::Stale`]: inputs changed. A recovery copy may have been made.
     /// - [`Error::Stopped`]: conflicts need attention. Read the catalog.
     /// - [`Error::Cancelled`]: a cancellable step was stopped. Steps that
     ///   change files always finish.
@@ -123,13 +133,26 @@ impl Review {
     /// Read the repository again after any result.
     pub fn execute(&self, execution: &mut Execution<'_>) -> Result<(), Error> {
         execution.check()?;
+        // Recovery itself may take time. Check again after it and after
+        // the last caller callback, before handing control to Git.
+        if matches!(self.steps.first(), Some(Step::Keep(_))) {
+            self.recheck()?;
+        }
+        for step in &self.steps {
+            if matches!(step, Step::Git { .. } | Step::Discard { .. }) {
+                execution.check()?;
+                self.recheck()?;
+            }
+            self.perform(step, execution)
+                .map_err(|error| self.explain(error))?;
+        }
+        Ok(())
+    }
+
+    fn recheck(&self) -> Result<(), Error> {
         let now = prepare(&self.root, self.operation.clone()).map_err(|_| Error::Stale)?;
         if now != *self {
             return Err(Error::Stale);
-        }
-        for step in &self.steps {
-            self.perform(step, execution)
-                .map_err(|error| self.explain(error))?;
         }
         Ok(())
     }
@@ -141,15 +164,31 @@ impl Review {
                 args,
                 input,
                 cancellable,
-            } => run(
-                root,
-                &Run {
+            } => {
+                let step = Run {
                     args,
                     input: input.as_deref(),
                     cancellable: *cancellable,
-                },
-                execution,
-            ),
+                    index: None,
+                };
+                if matches!(self.operation, Operation::Commit(_) | Operation::Amend(_)) {
+                    return self.commit(step, execution);
+                }
+                if let Operation::DeleteBranch {
+                    name,
+                    unmerged: true,
+                } = &self.operation
+                {
+                    self.check_unused(name)?;
+                }
+                run(root, &step, execution)
+            }
+            Step::Discard {
+                path,
+                expected,
+                patch,
+            } => self.discard(path, *expected, patch.as_ref()),
+            Step::DropStash(before) => self.drop_stash(before, execution),
             Step::Keep(Kept::Files { reason, paths }) => {
                 recovery::save(root, reason, Scope::Disk(paths)).map(drop)
             }
@@ -157,22 +196,40 @@ impl Review {
                 recovery::save(root, reason, Scope::All).map(drop)
             }
             Step::Keep(Kept::Commit { id, kind, reason }) => recovery::keep(root, id, kind, reason),
-            Step::Join(mode) => self.join(*mode, execution),
+            Step::Join(mode, upstream, tracking) => self.join(*mode, upstream, tracking, execution),
         }
     }
 
     /// A fetch can take long, so the worktree is compared again before joining.
-    fn join(&self, mode: PullMode, execution: &mut Execution<'_>) -> Result<(), Error> {
+    fn join(
+        &self,
+        mode: PullMode,
+        upstream: &Upstream,
+        tracking: &str,
+        execution: &mut Execution<'_>,
+    ) -> Result<(), Error> {
         let partial = |reason: &str| Error::Command(format!("The fetch is complete, but {reason}"));
+        execution
+            .check()
+            .map_err(|_| partial("the join was cancelled."))?;
         let now = catalog(&self.root)?;
         let (_, repo) = open_trusted(&self.root)?;
-        if state_guard(&self.root, repo.git_dir(), &now)? != self.state {
+        let index = crate::process::fingerprint(&self.root, &["ls-files", "--stage", "-z"])?;
+        if state_guard(&self.root, repo.git_dir(), &now, index)? != self.state {
             return Err(partial(
                 "your files changed meanwhile, so the branch was left alone.",
             ));
         }
-        let target = commit_id(&self.root, "@{upstream}")?;
-        let (ahead, behind) = now.divergence.ok_or(Error::Status)?;
+        if now.upstream.as_ref() != Some(upstream)
+            || guard::remote_guard(&self.root, &upstream.remote)? != self.guard
+            || guard::tracking(&self.root)? != tracking
+        {
+            return Err(partial("the upstream changed. The branch was left alone."));
+        }
+        let target = commit_id(&self.root, tracking)?;
+        let head = guard::head(&now)?;
+        let ahead = guard::count(&self.root, &format!("{target}..{head}"))?;
+        let behind = guard::count(&self.root, &format!("{head}..{target}"))?;
         if behind == 0 {
             return Ok(());
         }
@@ -226,8 +283,24 @@ impl Review {
 pub fn prepare(root: &Path, operation: Operation) -> Result<Review, Error> {
     let (root, repo) = open_trusted(root)?;
     let c = catalog(&root)?;
-    let state = state_guard(&root, repo.git_dir(), &c)?;
-    let plan = plan::plan(&root, &c, &operation)?;
+    let index = crate::process::fingerprint(&root, &["ls-files", "--stage", "-z"])?;
+    let state = state_guard(&root, repo.git_dir(), &c, index)?;
+    let base = crate::CommitBase {
+        branch: c.branch.clone(),
+        head: c.head.clone(),
+        entries: index,
+    };
+    let mut plan = plan::plan(&root, &c, &operation)?;
+    if matches!(
+        operation,
+        Operation::WorktreeRemove(_)
+            | Operation::Abort
+            | Operation::ApplyPatch { .. }
+            | Operation::StashSave { .. }
+            | Operation::DeleteBranch { .. }
+    ) {
+        plan.details.push_str("\n\nPause other writers until this finishes. Git cannot protect against every change during this step.");
+    }
     Ok(Review {
         root,
         operation,
@@ -236,6 +309,7 @@ pub fn prepare(root: &Path, operation: Operation) -> Result<Review, Error> {
         details: plan.details,
         risk: plan.risk,
         state,
+        base,
         guard: plan.guard,
     })
 }

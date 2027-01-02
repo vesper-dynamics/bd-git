@@ -110,7 +110,10 @@ pub(super) fn sync(root: &Path, c: &Catalog, operation: &Operation) -> Result<Pl
             Ok(Plan::new(
                 "Pull",
                 format!("Fetch {} into {}, then {how}.", u.label(), branch(c)?),
-                [fetch(&u.remote, false), Step::Join(*mode)],
+                [
+                    fetch(&u.remote, false),
+                    Step::Join(*mode, u.clone(), guard::tracking(root)?),
+                ],
             )
             .guard(remote_guard(root, &u.remote)?))
         }

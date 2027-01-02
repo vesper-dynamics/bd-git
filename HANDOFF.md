@@ -6,8 +6,14 @@ Updated 2027-01-02.
 
 - Owns every Git command of Spool and bd-vcs. Git's porcelain formats supply
   status, patches and history; gix opens and identifies the repository.
-- Operations are reviewed, prepared again just before they run, and refused if
-  anything changed. Work they remove is kept under `refs/bd-git/recovery/`.
+- Clients submit commit and amend against the displayed `Snapshot::commit_base`.
+  Git uses a private index. Verify HEAD and staged changes after uncertain results.
+- Reviewed inputs are checked after Recovery and before execution. Discard
+  examines the displaced entry. Restaging keeps the staged version. A lossy
+  Recovery conversion stops the operation. Patch application requires review.
+- [tests/preservation.rs](tests/preservation.rs) covers the b306667 audit,
+  including execution barriers, a writer inside a commit hook, ignored files,
+  abort, exact paths, custom markers, upstream changes and cancellation.
 - `actions` decides what both clients offer.
 - `names` gives Weft's prompt and completion the branch and references without gix
   or a Git process. It does not read the `reftable` format.
@@ -17,13 +23,16 @@ Updated 2027-01-02.
 
 ## Broken or untested
 
-- The recheck is not a lock. Another Git process can act between it and the
-  operation; Git's own locks and checks are then the protection.
+- Pause other writers. Git cannot lock worktrees, config and references together.
+  A writer with an open file descriptor can continue writing after a rename.
+  Cross-device discard is refused. Forced branch deletion retains its config.
+- Drop and Pop require a single stash for conditional ref deletion. Apply
+  works by ID. The audit rerun excluded push tests and used local remotes.
 - Sign-in was tested only against a stand-in local server. No real account,
   SSH agent or hosted remote was used.
 - Filters such as LFS run as configured, but are not tested.
 
 ## Next
 
-- An independent audit of the operations and of what recovery keeps.
+- Test unusual filter configurations and linked worktrees on separate mounts.
 - Ordering commits in a rebase.

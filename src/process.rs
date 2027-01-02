@@ -165,10 +165,19 @@ pub(crate) fn read(root: &Path, args: &[impl AsRef<OsStr>]) -> Result<Vec<u8>, E
 
 /// Hash output of any length without keeping it.
 pub(crate) fn fingerprint(root: &Path, args: &[impl AsRef<OsStr>]) -> Result<u64, Error> {
-    let mut child = reader(root, args)
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(unavailable)?;
+    fingerprint_index(root, args, None)
+}
+
+pub(crate) fn fingerprint_index(
+    root: &Path,
+    args: &[impl AsRef<OsStr>],
+    index: Option<&Path>,
+) -> Result<u64, Error> {
+    let mut command = reader(root, args);
+    if let Some(index) = index {
+        command.env("GIT_INDEX_FILE", index);
+    }
+    let mut child = command.stderr(Stdio::null()).spawn().map_err(unavailable)?;
     let mut pipe = child.stdout.take().ok_or(Error::Status)?;
     let mut hash = crate::diff::Fnv::default();
     let mut buffer = vec![0; 64 * 1024];
@@ -286,6 +295,7 @@ fn unattended(command: &mut Command, askpass: Option<&Path>) {
 
 /// One step of an operation.
 pub(crate) struct Run<'a> {
+    pub index: Option<&'a Path>,
     pub args: &'a [OsString],
     pub input: Option<&'a [u8]>,
     /// Whether stopping half way leaves nothing behind in the worktree.
@@ -314,8 +324,10 @@ impl Drop for Uninterrupted {
 
 /// Run Git for an operation, passing its output on while it works.
 pub(crate) fn run(root: &Path, step: &Run<'_>, execution: &mut Execution<'_>) -> Result<(), Error> {
-    execution.check()?;
     let mut command = command(root);
+    if let Some(index) = step.index {
+        command.env("GIT_INDEX_FILE", index);
+    }
     command
         .args(step.args)
         .env("GIT_EDITOR", "true")
@@ -354,6 +366,9 @@ pub(crate) fn run(root: &Path, step: &Run<'_>, execution: &mut Execution<'_>) ->
     let mut stop: Option<Instant> = None;
     let mut exited: Option<(std::process::ExitStatus, Instant)> = None;
     loop {
+        if exited.is_some() && stop.is_some() {
+            break;
+        }
         match receiver.recv_timeout(POLL) {
             Ok(chunk) => {
                 (execution.output)(&chunk);
@@ -388,6 +403,31 @@ pub(crate) fn run(root: &Path, step: &Run<'_>, execution: &mut Execution<'_>) ->
             }
             Some(at) if at.elapsed() > GRACE => signal(&child, terminal, Signal::KILL),
             _ => {}
+        }
+    }
+    // Git can exit on TERM while a hook still owns the group's pipes.
+    // Only a nonterminal child has a process group of its own.
+    if let Some(at) = stop
+        && !terminal
+        && let Some(pid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw)
+    {
+        loop {
+            let escalate = at.elapsed() >= GRACE;
+            let result = if escalate {
+                kill_process_group(pid, Signal::KILL)
+            } else {
+                rustix::process::test_kill_process_group(pid)
+            };
+            match result {
+                Err(rustix::io::Errno::SRCH) => break,
+                Err(_) => {
+                    return Err(Error::Command(
+                        "Git stopped, but its helpers may still be running.".into(),
+                    ));
+                }
+                Ok(()) if escalate => break,
+                Ok(()) => std::thread::sleep(POLL),
+            }
         }
     }
     match exited {

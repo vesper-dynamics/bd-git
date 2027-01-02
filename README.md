@@ -32,7 +32,9 @@ println!("{}\n{}", review.title(), review.details());
 review.execute(&mut Execution::new(Prompts::Terminal))?;
 ```
 
-`execute` prepares the operation again and returns `Error::Stale` if anything differs. `Execution` passes Git's output on, decides how Git may ask for a password, and can stop steps that talk to a remote or make a commit. Steps that change files always finish.
+For commit and amend forms, use `snapshot.commit_base.prepare(root, operation)` from the displayed snapshot. A changed branch, parent or staged entry requires a fresh look. Git commits from a private index copy. Check HEAD and the index before retrying if the outcome could not be verified.
+
+`execute` checks reviewed inputs again after saving work and before running Git. A changed input can return `Error::Stale` even if a recovery copy was already made. Keep other writers paused. Git cannot lock files, linked worktrees, config and refs as one transaction. `Execution` passes Git's output on, decides how Git may ask for a password, and can stop steps that talk to a remote or make a commit. Steps that change files always finish.
 
 `init` and `clone` make repositories. `export` returns a patch and `Operation::ApplyPatch` applies one.
 
@@ -42,6 +44,8 @@ review.execute(&mut Execution::new(Prompts::Terminal))?;
 
 - Before an operation removes edits, a staged version, a conflict resolution, a stash or unmerged commits, it keeps a copy under `refs/bd-git/recovery/`. If that fails, nothing is removed. `Catalog::recoveries` lists the copies, and `Operation::Restore` and `Operation::Forget` bring them back or delete them.
 - An operation that would replace an untracked or ignored file is refused. Git alone overwrites ignored files silently.
+- Patches require confirmation and must pass separate disk and index checks. Recovery refuses edits that Git would store with different bytes. Discard needs a filesystem that can exchange the file with a temporary entry under the Git directory.
+- With several stashes, use Apply. Drop and Pop are refused because another writer can change a reflog position. Forced branch deletion checks the expected tip and retains branch settings.
 - There is no hard reset and no unconditional force push.
 
 The copies stay until someone deletes them. `git log --all` shows them and `git push --mirror` sends them.

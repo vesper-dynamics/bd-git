@@ -78,6 +78,36 @@ pub(super) fn conflicts(root: &Path, c: &Catalog, operation: &Operation) -> Resu
             let name = integration.name();
             if !matches!(operation, Operation::Continue) {
                 undeleted(root)?;
+                if integration == crate::workflow::Integration::Rebase
+                    && matches!(operation, Operation::Abort)
+                {
+                    // The original tip can contain files absent from both HEAD and the
+                    // index when a replay stops before the commit that added them.
+                    let (_, repo) = crate::repository::open_trusted(root)?;
+                    let dir = repo.git_dir();
+                    let backend = if dir.join("rebase-merge").is_dir() {
+                        "rebase-merge"
+                    } else {
+                        "rebase-apply"
+                    };
+                    let original = std::fs::read_to_string(dir.join(backend).join("orig-head"))
+                        .map_err(|_| Error::Status)?;
+                    let tip = original.trim_end();
+                    exact_commit(root, tip)?;
+                    protect(
+                        root,
+                        &[&[
+                            "diff",
+                            "--cached",
+                            "--no-renames",
+                            "--name-only",
+                            "-z",
+                            "--diff-filter=DT",
+                            tip,
+                            "--",
+                        ]],
+                    )?;
+                }
             }
             let keep = Step::Keep(Kept::Everything {
                 reason: format!("Files before leaving a {name}"),

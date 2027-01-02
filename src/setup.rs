@@ -114,12 +114,14 @@ pub fn clone(options: &CloneOptions, execution: &mut Execution<'_>) -> Result<Pa
     let url = options.url.as_os_string();
     args.extend(["--".into(), url, partial.0.clone().into()]);
     let step = Run {
+        index: None,
         args: &args,
         input: None,
         cancellable: true,
     };
     // A relative source is relative to the caller, as on the command line.
     let here = std::env::current_dir().map_err(|_| Error::Open)?;
+    execution.check()?;
     run(&here, &step, execution)?;
     execution.check()?;
     // Renaming replaces nothing but an empty folder.

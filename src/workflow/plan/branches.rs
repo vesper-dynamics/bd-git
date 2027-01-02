@@ -286,9 +286,16 @@ pub(super) fn branches(root: &Path, c: &Catalog, operation: &Operation) -> Resul
                     kind: format!("branch/{name}"),
                     reason: format!("Deleted branch {name}"),
                 }),
-                git(["branch", "--quiet", "--delete", "--force", "--", name]),
+                // Never force-delete whatever a name happens to mean later.
+                git([
+                    "update-ref",
+                    "--no-deref",
+                    "-d",
+                    &format!("refs/heads/{name}"),
+                    &id,
+                ]),
             ];
-            Ok(Plan::new("Delete unmerged branch", format!("Delete {name} ({}) even if its commits are merged nowhere. They are kept under Recovery.", short(&id)), steps)
+            Ok(Plan::new("Delete unmerged branch", format!("Delete {name} ({}) even if its commits are merged nowhere. They are kept under Recovery. Branch settings remain in Git config.", short(&id)), steps)
                 .risk(Risk::Removes)
                 .guard(guard))
         }
@@ -358,16 +365,10 @@ pub(super) fn worktrees(root: &Path, c: &Catalog, operation: &Operation) -> Resu
                     "This worktree has changes or an unfinished operation.",
                 ));
             }
-            let args = [
-                "ls-files",
-                "--others",
-                "--ignored",
-                "--exclude-standard",
-                "--directory",
-                "-z",
-            ];
-            let ignored = read(path, &args)?;
-            let names: Vec<String> = fields(&ignored).map(crate::path::escape).collect();
+            let (names, mut guard) = guard::other_files(path, true)?;
+            guard.push(hash(
+                format!("{:?}", (&inside.head, &inside.branch)).as_bytes(),
+            ));
             let mut steps = Vec::new();
             if let Some(id) = found.head.as_ref().filter(|_| found.branch.is_none()) {
                 steps = orphan(root, id, &format!("detached-{}", short(id)), None)?;
@@ -397,10 +398,7 @@ pub(super) fn worktrees(root: &Path, c: &Catalog, operation: &Operation) -> Resu
                 steps,
             )
             .risk(risk)
-            .guard([
-                hash(&ignored),
-                hash(format!("{:?}", inside.head).as_bytes()),
-            ]))
+            .guard(guard))
         }
         Operation::WorktreeLock(path) | Operation::WorktreeUnlock(path) => {
             let found = known(path)?;

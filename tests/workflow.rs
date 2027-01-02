@@ -147,7 +147,18 @@ fn stash_round_trip_guard_and_tags() {
         Err(Error::Stale)
     );
     let stash = workflow::catalog(root).unwrap().stashes.remove(0);
-    execute(root, Operation::StashDrop(stash)).unwrap();
+    // A reflog selector has no expected-old check. Refuse before even
+    // applying a pop when a new entry could shift its target.
+    let before = workflow::catalog(root).unwrap().stashes;
+    assert_eq!(before.len(), 2);
+    assert!(workflow::prepare(root, Operation::StashDrop(stash.clone())).is_err());
+    assert!(workflow::prepare(root, Operation::StashPop(stash)).is_err());
+    assert_eq!(workflow::catalog(root).unwrap().stashes, before);
+    assert_eq!(
+        fs::read(root.join("file.txt")).unwrap(),
+        b"base
+"
+    );
     let head = git(root, &["rev-parse", "HEAD"]);
     execute(
         root,

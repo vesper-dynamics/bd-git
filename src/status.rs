@@ -93,9 +93,19 @@ impl FileEntry {
     }
 }
 
+/// The branch, parent and staged entries displayed when a commit draft starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitBase {
+    pub(crate) branch: Option<String>,
+    pub(crate) head: Option<String>,
+    pub(crate) entries: u64,
+}
+
 /// Full read-only snapshot of a trusted local Git worktree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
+    /// Bind commit and amend requests to the staged state being shown.
+    pub commit_base: CommitBase,
     /// Summary counts and HEAD/branch identity.
     pub status: Status,
     /// Sorted list of staged, unstaged, and untracked files.
@@ -121,13 +131,27 @@ pub fn inspect(root: &Path, commit_limit: usize) -> Result<Snapshot, Error> {
     let head = repo.head().map_err(|_| Error::Head)?;
     let branch = head.referent_name().map(|name| name.shorten().to_string());
     let id = head.id().map(|id| id.to_string());
+    let index = crate::process::fingerprint(&root, &["ls-files", "--stage", "-z"])?;
     let files = entries(&root, None)?;
     let commits = if commit_limit == 0 || id.is_none() {
         Vec::new()
     } else {
         history(&root, &HistoryOptions::new(commit_limit))?
     };
+    let branches = refs::branches(&root)?;
+    let current = repo.head().map_err(|_| Error::Head)?;
+    if current.referent_name().map(|n| n.shorten().to_string()) != branch
+        || current.id().map(|id| id.to_string()) != id
+        || crate::process::fingerprint(&root, &["ls-files", "--stage", "-z"])? != index
+    {
+        return Err(Error::Stale);
+    }
     Ok(Snapshot {
+        commit_base: CommitBase {
+            branch: branch.clone(),
+            head: id.clone(),
+            entries: index,
+        },
         status: Status {
             branch,
             head: id,
@@ -135,7 +159,7 @@ pub fn inspect(root: &Path, commit_limit: usize) -> Result<Snapshot, Error> {
             worktree: files.iter().filter(|f| f.worktree.is_some()).count(),
         },
         files,
-        branches: refs::branches(&root)?,
+        branches,
         commits,
     })
 }
@@ -217,8 +241,10 @@ pub(crate) fn overwritten(
         for part in path.as_path().components() {
             at.push(part.as_os_str());
             depth.push(part.as_os_str());
-            let Ok(metadata) = std::fs::symlink_metadata(&at) else {
-                break;
+            let metadata = match std::fs::symlink_metadata(&at) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(_) => return Err(Error::Status),
             };
             let full = depth.len() == path.as_path().components().count();
             if metadata.is_dir() && !full {
